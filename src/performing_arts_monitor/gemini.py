@@ -80,10 +80,19 @@ class GeminiTriage:
     def triage_items(self, items: list[CollectedItem]) -> dict[str, dict[str, Any]]:
         results: dict[str, dict[str, Any]] = {}
         for batch in _batched(items, 18):
-            payload = self._triage_batch(batch)
-            for item in payload.get("items", []):
+            try:
+                payload = self._triage_batch(batch)
+            except Exception:
+                # Keep previous batches, and stop further calls on a provider failure.
+                break
+            valid_ids = {entry.fingerprint for entry in batch}
+            if not isinstance(payload.get("items"), list):
+                continue
+            for item in payload["items"]:
+                if not isinstance(item, dict):
+                    continue
                 item_id = str(item.get("id") or "").strip()
-                if item_id:
+                if item_id in valid_ids:
                     results[item_id] = item
         return results
 

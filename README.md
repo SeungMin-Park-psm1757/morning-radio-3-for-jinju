@@ -12,8 +12,8 @@ Performing Arts Monitor builds a daily Korean musical and performing arts digest
 - Collects official notices, auditions, company updates, and industry items from Korean musical and performing arts sites.
 - Uses RSS first where available, then falls back to HTML parsing.
 - Applies local scoring for source trust, recency, actionability, and tracked people or keyword hits.
-- Uses Gemini for relevance filtering, category classification, semantic deduplication, importance judgment, and one-line summaries.
-- Adds a second chapter of keyword-based news briefs gathered from Google News RSS and filtered through the same Gemini triage.
+- Optionally uses Gemini for relevance filtering, category classification, semantic deduplication, importance judgment, and one-line summaries.
+- Adds a second chapter of keyword-based news briefs gathered from Google News RSS and filtered through the same selection rules.
 - Writes per-run output plus an HTML archive index.
 
 ## Current Audition Focus
@@ -21,6 +21,15 @@ Performing Arts Monitor builds a daily Korean musical and performing arts digest
 - Keeps adult women-only stage audition notices.
 - Excludes child roles, mixed or men-only calls, and K-pop, dance-team, or model recruitment.
 - Prioritizes Seoul-area notices and renders audition timing, location or application route, and eligibility details as bullets.
+
+## Collection and verification
+
+- OTR time-only rows use the local run date. The posting time on the detail page takes precedence over the date in the listing. Application deadlines are separate.
+- Poster-only calls without a confirmed female role appear in the review list in `summary.md`. The digest does not treat them as eligible. The monitor does not perform OCR.
+- News searches cover stage auditions, grants and open calls, musicals, female roles, production companies and stage developments. Custom searches use the tracked keyword and people settings.
+- The default news limit is four. Each available category gets a slot first, then the remaining slots go to the highest-ranked distinct stories. An inaccessible article with a strong headline may be shown with a warning and a link.
+- The collector reads UTF-8 and Korean CP949/EUC-KR pages. Both chapters appear in the HTML archive. Long Telegram messages are split to preserve source links.
+- Check `run_metadata.json` for source failures and actual Gemini/local classification counts. A failed model batch falls back to local processing. The summary also counts articles available only as headlines.
 
 ## Quick Start
 
@@ -31,17 +40,19 @@ pip install -e .
 copy .env.example .env
 ```
 
-Set `GEMINI_API_KEY` in `.env`, then run:
+Run locally without a key. If you have verified free access and want model classification, set `GEMINI_API_KEY` in `.env` first.
 
 ```bash
 performing-arts-monitor
 ```
 
-For a no-API smoke test:
+To skip Gemini, use the following command. It still reads public sites and sends Telegram messages if credentials are configured. Leave the Telegram token and chat ID empty for a local preview.
 
 ```bash
 performing-arts-monitor --skip-llm
 ```
+
+Run offline regression tests after installation with `python -m unittest discover -s tests`.
 
 ## Main Outputs
 
@@ -89,7 +100,7 @@ The root `output/index.html` file lists recent runs as a lightweight archive pag
 The initial MVP collects from:
 
 - EMK
-- OTR
+- OTR auditions, support programs and notices
 - OD Musical
 - Shownote
 - SNCO
@@ -102,9 +113,11 @@ The initial MVP collects from:
 The workflow is defined in `.github/workflows/daily-monitor.yml`.
 
 - Schedule: weekdays `09:00 KST`
-- Actual GitHub cron is set to `09:07 KST` to avoid the top-of-hour schedule drop zone while still treating the write slot as `09:00 KST`
+- Actual GitHub cron is set to `09:10 KST` to avoid the top-of-hour schedule drop zone while still treating the write slot as `09:00 KST`
 - Default collection window: from the previous scheduled write slot to the current run time
 - Manual `workflow_dispatch` runs default to a `72h` override for easier validation
 - Telegram delivery is enabled when Telegram secrets are present
+- Scheduled and manual Actions runs use local classification by default. The existing Gemini secret is used only when the repository variable `PERFORMING_ARTS_MONITOR_USE_GEMINI` is `true`. Only enable it after verifying free access for the project and model.
+- Repository variables `PERFORMING_ARTS_MONITOR_TRACKED_PEOPLE` and `PERFORMING_ARTS_MONITOR_TRACKED_KEYWORDS` accept comma-separated values. Empty values use the defaults. The base topic searches stay active. Avoid private terms because this repository publishes the run summary.
 - Manual runs are supported with `workflow_dispatch`
 - A monthly heartbeat commit prevents GitHub from disabling the public repository's scheduled workflow after 60 days of inactivity.

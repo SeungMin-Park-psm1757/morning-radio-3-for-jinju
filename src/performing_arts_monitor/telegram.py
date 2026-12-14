@@ -18,11 +18,12 @@ def send_digest(
     public_links: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     chat_info = _get_chat_info(config)
-    text = _prepare_single_text_message(digest_markdown, public_links)
-    message_id = _send_text_message(config, text)
+    messages = _prepare_text_messages(digest_markdown, public_links)
+    message_ids = [_send_text_message(config, text) for text in messages]
     return {
         "sent": True,
-        "message_id": message_id,
+        "message_id": message_ids[0],
+        "message_ids": message_ids,
         "target_type": chat_info.get("type"),
         "target_title": chat_info.get("title"),
         "target_username": chat_info.get("username"),
@@ -78,13 +79,26 @@ def _send_text_message(config: AppConfig, text: str) -> int:
     return int(data["result"]["message_id"])
 
 
-def _prepare_single_text_message(markdown: str, public_links: dict[str, str] | None) -> str:
-    text = _markdown_to_telegram_html(markdown)
-    text = _append_public_links(text, public_links)
-    if len(text) <= TELEGRAM_MAX_MESSAGE:
-        return text
-    compact_text = _truncate_html_message(text, TELEGRAM_MAX_MESSAGE)
-    return compact_text
+def _prepare_text_messages(markdown: str, public_links: dict[str, str] | None) -> list[str]:
+    text = _append_public_links(_markdown_to_telegram_html(markdown), public_links)
+    # The renderer closes every tag on its own line. Prefer whole articles, then whole lines.
+    messages: list[str] = []
+    current = ""
+    for block in re.split(r"\n(?=- <b>|<b>바로가기)", text):
+        parts = [block] if len(block) <= TELEGRAM_MAX_MESSAGE else block.splitlines()
+        for part in parts:
+            if len(current) + len(part) + 1 > TELEGRAM_MAX_MESSAGE and current.strip():
+                messages.append(current.strip())
+                current = ""
+            if len(part) > TELEGRAM_MAX_MESSAGE and "<a href=" not in part:
+                plain = html.unescape(re.sub(r"<[^>]+>", "", part))
+                for offset in range(0, len(plain), 500):
+                    messages.append(html.escape(plain[offset:offset + 500]))
+            else:
+                current = f"{current}\n{part}" if current else part
+    if current.strip():
+        messages.append(current.strip())
+    return messages
 
 
 def _append_public_links(text: str, public_links: dict[str, str] | None) -> str:
@@ -117,6 +131,9 @@ def _markdown_to_telegram_html(markdown: str) -> str:
         if line.startswith("# "):
             lines.append(f"<b>{html.escape(line[2:])}</b>")
             continue
+        if line.startswith("### "):
+            lines.append(f"<b>{html.escape(line[4:])}</b>")
+            continue
         if line.startswith("## "):
             lines.append("")
             lines.append(f"<b>{html.escape(line[3:])}</b>")
@@ -146,18 +163,6 @@ def _inline_markdown_to_html(text: str) -> str:
         url = html.escape(url_match.group(1), quote=True)
         return f'<a href="{url}">원문 보기</a>'
     return escaped
-
-
-def _truncate_html_message(text: str, limit: int) -> str:
-    if len(text) <= limit:
-        return text
-
-    plain = re.sub(r"<[^>]+>", "", text)
-    plain = html.unescape(plain)
-    trimmed = plain[: max(0, limit - 1)].rstrip()
-    if trimmed.endswith("…"):
-        return html.escape(trimmed)
-    return html.escape(trimmed + "…")
 
 
 def _telegram_url(config: AppConfig, method: str) -> str:

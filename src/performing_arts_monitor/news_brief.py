@@ -5,6 +5,7 @@ import html
 import json
 import math
 import re
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from urllib.parse import quote, quote_plus, urlparse
@@ -14,7 +15,8 @@ import requests
 from bs4 import BeautifulSoup
 from dateutil import parser as date_parser
 
-from performing_arts_monitor.config import AppConfig
+from performing_arts_monitor.config import AppConfig, DEFAULT_TRACKED_KEYWORDS
+from performing_arts_monitor.sources import page_encoding
 from performing_arts_monitor.models import CollectedItem
 
 GOOGLE_NEWS_SEARCH = "https://news.google.com/rss/search?q={query}&hl=ko&gl=KR&ceid=KR:ko"
@@ -73,19 +75,21 @@ TRAILING_CUT_MARKERS = (
 )
 
 PERFORMANCE_CONTEXT_TERMS = (
-    "뮤지컬",
-    "연극",
-    "공연예술",
-    "오페라",
-    "오디션",
-    "캐스팅",
-    "개막",
-    "초연",
-    "프리뷰",
+    "뮤지컬", "연극", "공연예술", "오페라", "대학로", "극단", "공연제작사",
+    "공연장", "예술인", "창작지원", "한국문화예술위원회", "문화재단",
 )
 NEWS_PRIORITY_TERMS = (
     "오디션",
     "오디션공고",
+    "앙상블",
+    "공모",
+    "레지던시",
+    "제작지원",
+    "쇼케이스",
+    "캐스트",
+    "출연",
+    "업무협약",
+    "채용",
     "모집",
     "모집요강",
     "지원서",
@@ -167,6 +171,28 @@ class NewsQuery:
     key: str
     label: str
     query: str
+    focus_terms: tuple[str, ...] = ()
+
+
+def _fetch_news_feed(query: NewsQuery, timeout: int) -> list[feedparser.FeedParserDict]:
+    url = GOOGLE_NEWS_SEARCH.format(query=quote_plus(query.query))
+    for attempt in range(2):
+        try:
+            response = requests.get(
+                url,
+                timeout=timeout,
+                headers={"User-Agent": NEWS_USER_AGENT, "Accept": "application/rss+xml"},
+            )
+            response.raise_for_status()
+            break
+        except requests.RequestException as exc:
+            if attempt or (exc.response is not None and exc.response.status_code < 500):
+                raise
+            time.sleep(1)
+    parsed = feedparser.parse(response.content)
+    if not parsed.entries and (parsed.bozo or not parsed.version):
+        raise ValueError("RSS 형식 오류")
+    return parsed.entries
 
 
 def collect_keyword_news(
@@ -174,33 +200,53 @@ def collect_keyword_news(
     config: AppConfig,
     start_utc: datetime,
     now: datetime,
+    errors: dict[str, str] | None = None,
 ) -> list[CollectedItem]:
     queries = _build_queries(config, hours_back=max(24, math.ceil((now - start_utc).total_seconds() / 3600.0)))
     collected: dict[str, CollectedItem] = {}
-    resolved_url_cache: dict[str, str] = {}
     article_cache: dict[str, tuple[str, str, str | None, float]] = {}
 
+    if errors is None:
+        errors = {}
+    deadline = time.monotonic() + 360
+    timeout = min(config.request_timeout_seconds, 8)
+    seen_links: set[str] = set()
+    feeds = []
     for query in queries:
-        url = GOOGLE_NEWS_SEARCH.format(query=quote_plus(query.query))
+        if time.monotonic() >= deadline:
+            errors["keyword_news_timeout"] = "뉴스 수집 시간 초과로 일부 검색을 완료하지 못했습니다."
+            break
         try:
-            response = requests.get(
-                url,
-                timeout=config.request_timeout_seconds,
-                headers={"User-Agent": NEWS_USER_AGENT, "Accept": "application/rss+xml"},
-            )
-            response.raise_for_status()
-        except requests.RequestException:
-            continue
+            feeds.append((query, _fetch_news_feed(query, timeout)))
+        except requests.RequestException as exc:
+            code = f"HTTP {exc.response.status_code}" if exc.response is not None else type(exc).__name__
+            errors[f"news_{query.key}"] = code
+        except ValueError:
+            errors[f"news_{query.key}"] = "RSS 형식 오류"
 
-        parsed = feedparser.parse(response.text)
-        for entry in parsed.entries[: config.news_per_query_limit * 2]:
+    for query, feed in feeds:
+        processed = 0
+        # RSS matches may come from incidental body text. Read topic-specific headlines first.
+        entries = sorted(
+            feed,
+            key=lambda e: bool(_find_mentions(str(e.get("title") or ""), query.focus_terms)),
+            reverse=True,
+        )
+        for entry in entries:
+            if time.monotonic() >= deadline:
+                errors["keyword_news_timeout"] = "뉴스 수집 시간 초과로 일부 검색을 완료하지 못했습니다."
+                break
+            if processed >= config.news_per_query_limit:
+                break
             published_at = _parse_published(entry)
-            if published_at is None or published_at < start_utc:
+            if published_at is None or not start_utc <= published_at <= now:
                 continue
 
             raw_title = _normalize_whitespace(str(entry.get("title") or ""))
             title, source_name = _extract_title_and_source(entry, raw_title)
             link = _normalize_whitespace(str(entry.get("link") or ""))
+            if not title or not link.startswith(("https://", "http://")) or link in seen_links:
+                continue
             summary = _clean_html(str(entry.get("summary") or ""))
             combined = _normalize_whitespace(" ".join(value for value in (title, summary, source_name) if value))
             matched_people = _find_mentions(combined, config.tracked_people)
@@ -208,31 +254,35 @@ def collect_keyword_news(
             if not _looks_relevant(combined, matched_people, matched_keywords):
                 continue
 
-            resolved_url = resolved_url_cache.get(link)
-            if resolved_url is None:
-                resolved_url = _resolve_google_news_url(link, timeout=config.request_timeout_seconds) or link
-                resolved_url_cache[link] = resolved_url
+            seen_links.add(link)
+            processed += 1
+            resolved_url = _resolve_google_news_url(link, timeout=timeout) or link
             article_payload = article_cache.get(resolved_url)
+            if _extract_domain(resolved_url) == "news.google.com":
+                article_payload = ("", "", None, 0.0)
             if article_payload is None:
                 article_payload = _fetch_article_detail(
                     resolved_url,
                     title=title,
-                    timeout=config.request_timeout_seconds,
+                    timeout=timeout,
                 )
                 article_cache[resolved_url] = article_payload
             article_summary, article_body, article_url, article_quality = article_payload
             effective_url = article_url or resolved_url
             effective_domain = _extract_domain(effective_url)
-            if article_quality < _minimum_article_quality(effective_domain):
-                continue
+            headline_only = article_quality < _minimum_article_quality(effective_domain)
+            if headline_only:
+                if not (_strong_news_title(title) or matched_people):
+                    continue
+                article_summary, article_body, article_quality = title, "", 0.0
+                effective_url = link
+                effective_domain = _extract_domain(link)
             if article_summary:
                 summary = article_summary
             if article_body:
                 combined = _normalize_whitespace(" ".join(value for value in (title, summary, article_body, source_name) if value))
                 matched_people = _find_mentions(combined, config.tracked_people)
                 matched_keywords = _find_mentions(combined, config.tracked_keywords)
-                if not _looks_relevant(combined, matched_people, matched_keywords):
-                    continue
 
             fingerprint = _fingerprint(title, source_name, effective_url)
             source_weight = _source_weight(
@@ -254,7 +304,7 @@ def collect_keyword_news(
                     url=effective_url,
                     published_at=published_at,
                     summary=summary,
-                    body_text=article_body or summary,
+                    body_text=article_body,
                     attachments=[],
                     external_urls=[],
                     source_weight=source_weight,
@@ -266,6 +316,7 @@ def collect_keyword_news(
                         "matched_keywords": matched_keywords,
                         "source_url": link,
                         "article_quality": article_quality,
+                        "headline_only": headline_only,
                         "resolved_domain": effective_domain,
                     },
                 ),
@@ -280,24 +331,29 @@ def collect_keyword_news(
 
 def _build_queries(config: AppConfig, *, hours_back: int) -> list[NewsQuery]:
     day_window = max(1, min(7, math.ceil(hours_back / 24)))
-    context = '"뮤지컬" OR "연극" OR "공연예술" OR "공연" OR "오페라"'
-    news_focus = '"오디션" OR "오디션공고" OR "지원자격" OR "모집요강" OR "여배우모집" OR "여성배역" OR "서울 오디션" OR "대학로 오디션" OR "캐스팅" OR "개막" OR "초연" OR "지원사업" OR "창작지원"'
+    context = '"뮤지컬" OR "연극" OR "공연예술" OR "오페라"'
+    topics = (
+        ("audition", "무대 오디션", '"오디션" OR "배우 모집" OR "출연자 모집" OR "앙상블 모집"'),
+        ("support", "지원사업", '"공모" OR "지원사업" OR "창작지원" OR "제작 지원" OR "레지던시"'),
+        ("musical", "뮤지컬", '"초연" OR "캐스팅" OR "개막" OR "출연" OR "라인업" OR "쇼케이스"'),
+        ("female", "여성 배역", '"여배우" OR "여성 배우" OR "여자 배우" OR "여성 앙상블"'),
+        ("production", "제작사", '"제작사" OR "업무협약" OR "채용" OR "공동제작"'),
+        ("stage", "공연 소식", '"라인업" OR "개막" OR "초연" OR "재연" OR "캐스팅"'),
+    )
+    queries = []
+    for key, label, terms in topics:
+        scope = '"뮤지컬"' if key == "musical" else f"({context})"
+        focus = tuple(re.findall(r'"([^"]+)"', terms))
+        queries.append(NewsQuery(key, label, f'{scope} ({terms}) when:{day_window}d', focus))
 
-    queries = [
-        NewsQuery(
-            key="industry",
-            label="공연 업계",
-            query=f'({context}) ({news_focus}) when:{day_window}d',
-        ),
-    ]
-
-    keyword_terms = [keyword for keyword in config.tracked_keywords if keyword not in {"뮤지컬"}]
+    keyword_terms = list(config.tracked_keywords) if config.tracked_keywords != DEFAULT_TRACKED_KEYWORDS else []
     for index, chunk in enumerate(_chunks(keyword_terms, 3), start=1):
         quoted = " OR ".join(f'"{term}"' for term in chunk)
         queries.append(
             NewsQuery(
                 key=f"keyword_{index}",
                 label=f"키워드 {index}",
+                focus_terms=tuple(chunk),
                 query=f"({quoted}) ({context}) when:{day_window}d",
             )
         )
@@ -308,6 +364,7 @@ def _build_queries(config: AppConfig, *, hours_back: int) -> list[NewsQuery]:
             NewsQuery(
                 key=f"people_{index}",
                 label=f"인물 {index}",
+                focus_terms=tuple(chunk),
                 query=f"({quoted}) ({context} OR \"캐스팅\" OR \"인터뷰\") when:{day_window}d",
             )
         )
@@ -417,6 +474,7 @@ def _fetch_article_detail(url: str, *, title: str, timeout: int) -> tuple[str, s
         if "text/html" not in content_type:
             return "", "", response.url, 0.0
         domain = _extract_domain(response.url or url)
+        response.encoding = page_encoding(response.content)
         soup = BeautifulSoup(response.text[:900000], "html.parser")
         summary = _clean_summary_text(
             _extract_meta_content(soup, "og:description", "property")
@@ -432,6 +490,12 @@ def _fetch_article_detail(url: str, *, title: str, timeout: int) -> tuple[str, s
         )
         if body_text:
             body_text = _clean_body_text(body_text, domain=domain, title=title, summary=summary)
+        if re.search(r"�|[\x80-\xff]{5,}", summary):
+            summary = ""
+        if re.search(r"�|[\x80-\xff]{5,}", body_text):
+            body_text = ""
+        if not body_text and _is_low_quality_summary(summary, title):
+            return "", "", response.url, 0.0
         if _is_low_quality_summary(summary, title) and body_text:
             summary = _first_sentences(body_text)
         if _is_low_quality_summary(summary, title):
@@ -449,24 +513,30 @@ def _extract_meta_content(soup: BeautifulSoup, key: str, attribute: str) -> str:
     return ""
 
 
+def _strong_news_title(title: str) -> bool:
+    compact = title.lower().replace(" ", "")
+    return (
+        any(term in compact for term in PERFORMANCE_CONTEXT_TERMS)
+        and any(term in compact for term in NEWS_PRIORITY_TERMS if term not in {"서울", "대학로"})
+    )
+
+
 def _looks_relevant(text: str, matched_people: list[str], matched_keywords: list[str]) -> bool:
-    lowered = text.lower()
-    has_context = any(term.lower() in lowered for term in PERFORMANCE_CONTEXT_TERMS)
-    if not has_context:
+    lowered = text.lower().replace(" ", "")
+    if not any(term in lowered for term in PERFORMANCE_CONTEXT_TERMS):
         return False
-    if any(term.lower() in lowered for term in NEWS_EXCLUDE_TERMS) and not matched_people:
-        return False
-    if any(term.lower() in lowered for term in NEWS_PENALTY_TERMS) and not matched_people:
-        return False
-    if matched_people or matched_keywords:
+    if matched_people:
         return True
-    has_strict_context = any(term in lowered for term in ("뮤지컬", "연극", "오페라", "공연예술"))
-    return has_strict_context and any(term.lower() in lowered for term in NEWS_PRIORITY_TERMS)
+    if _strong_news_title(text) and any(term in lowered for term in ("뮤지컬", "연극", "공연예술", "오페라")):
+        return not any(term in lowered for term in ("포토", "화보", "팬미팅", "굿즈"))
+    if any(term.lower() in lowered for term in NEWS_EXCLUDE_TERMS + NEWS_PENALTY_TERMS):
+        return False
+    return bool(matched_keywords or _strong_news_title(text))
 
 
 def _find_mentions(text: str, values: tuple[str, ...]) -> list[str]:
-    lowered = text.lower()
-    return [value for value in values if value.lower() in lowered]
+    lowered = text.lower().replace(" ", "")
+    return [value for value in values if value.lower().replace(" ", "") in lowered]
 
 
 def _extract_domain(url: str) -> str:

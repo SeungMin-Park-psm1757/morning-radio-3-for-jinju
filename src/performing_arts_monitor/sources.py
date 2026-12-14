@@ -124,6 +124,7 @@ SOURCES: tuple[SourceDefinition, ...] = (
     SourceDefinition("emk_news", "EMK 뉴스", "EMK", "official_news", 12.0, EMK_NEWS_FEED),
     SourceDefinition("emk_recruit", "EMK 채용", "EMK", "official_notice", 12.0, EMK_RECRUIT_FEED),
     SourceDefinition("otr_audition", "OTR 오디션", "OTR", "community_board", 8.0, OTR_AUDITION_FEED),
+    SourceDefinition("otr_support", "OTR 지원사업", "OTR", "community_board", 8.0, "https://otr.co.kr/support/"),
     SourceDefinition("otr_notice", "OTR 공지", "OTR", "community_board", 7.0, OTR_NOTICE_FEED),
     SourceDefinition("od_notice", "OD 오디션", "OD", "official_audition", 18.0, OD_NOTICE_URL),
     SourceDefinition("od_news", "OD 뉴스", "OD", "official_news", 12.0, OD_NEWS_URL),
@@ -161,6 +162,9 @@ def collect_items(
         try:
             items = _collect_source(source, config=config, now=reference_time, cutoff=cutoff)
             collected.extend(items)
+            failed = sum(bool(item.metadata.get("detail_failed")) for item in items)
+            if failed:
+                errors[f"{source.key}_detail"] = f"상세 페이지 {failed}건 수집 실패"
         except Exception as exc:  # pragma: no cover - resilience path
             errors[source.key] = str(exc)
 
@@ -182,6 +186,8 @@ def _collect_source(
     now: datetime,
     cutoff: datetime,
 ) -> list[CollectedItem]:
+    if source.key == "otr_support":
+        return _collect_feed_fallback_table(source, config=config, now=now, cutoff=cutoff)
     if source.key.startswith("emk_") or source.key.startswith("otr_"):
         return _collect_feed_source(source, config=config, now=now, cutoff=cutoff)
     if source.key.startswith("od_"):
@@ -206,8 +212,11 @@ def _collect_feed_source(
     now: datetime,
     cutoff: datetime,
 ) -> list[CollectedItem]:
-    response = _get(source.url, config)
-    parsed = feedparser.parse(response.text)
+    try:
+        response = _get(source.url, config)
+        parsed = feedparser.parse(response.content)
+    except (requests.RequestException, ValueError):
+        return _collect_feed_fallback_table(source, config=config, now=now, cutoff=cutoff)
     channel_title = _normalize_whitespace(str(parsed.feed.get("title") or ""))
     if not parsed.entries or channel_title.startswith("댓글:"):
         return _collect_feed_fallback_table(source, config=config, now=now, cutoff=cutoff)
@@ -215,7 +224,7 @@ def _collect_feed_source(
     items: list[CollectedItem] = []
     for entry in parsed.entries[: config.max_source_items * 2]:
         published_at = _parse_datetime(str(entry.get("published") or entry.get("updated") or ""), config)
-        if published_at is None or published_at < cutoff:
+        if published_at is None or not cutoff <= published_at <= now:
             continue
 
         title = _extract_feed_title(entry)
@@ -225,16 +234,13 @@ def _collect_feed_source(
         if not raw_url:
             continue
 
-        detail = _detail_from_url(raw_url, source.key, config)
+        try:
+            detail = _detail_from_url(raw_url, source.key, config)
+        except (requests.RequestException, ValueError):
+            detail = DetailPayload(None, "", "", [], [], None)
         body_text = detail.body_text or _clean_html(entry.get("summary", ""))
         summary = detail.summary or _first_sentences(body_text or title)
-        resolved_url = detail.resolved_url or raw_url
-        effective_published_at = _resolved_published_at(published_at, detail.published_at, cutoff=cutoff, now=now)
-        url = resolved_url
-        if source.site_name == "OTR":
-            promoted = _promote_external_url(detail.external_urls)
-            if promoted:
-                url = promoted
+        url = detail.resolved_url or raw_url
 
         items.append(
             CollectedItem(
@@ -244,14 +250,14 @@ def _collect_feed_source(
                 source_kind=source.source_kind,
                 title=title,
                 url=url,
-                published_at=effective_published_at,
+                published_at=published_at,
                 summary=summary,
                 body_text=body_text,
                 attachments=detail.attachments,
                 external_urls=detail.external_urls,
                 source_weight=source.source_weight,
                 fingerprint=_fingerprint(title, url, source.key),
-                metadata={"raw_url": raw_url},
+                metadata={"raw_url": raw_url, "detail_failed": detail.resolved_url is None},
             )
         )
         if len(items) >= config.max_source_items:
@@ -280,20 +286,27 @@ def _collect_feed_fallback_table(
         if len(title) < 4 or re.fullmatch(r"\d+", title):
             continue
         raw_url = urljoin(list_url, anchor.get("href", "").strip())
-        published_at = _extract_board_row_datetime(cells, row.get_text(" ", strip=True), source.key, config)
-        if not title or not raw_url or published_at is None or published_at < cutoff:
+        if source.key == "otr_audition" and not re.search(r"뮤지컬|연극|오페라|공연예술|극단|대학로|무대배우|창극", title):
+            continue
+        if source.key == "otr_support" and not re.search(r"뮤지컬|연극|오페라|공연|극단|극장|예술인", title):
+            continue
+        published_at = _extract_board_row_datetime(cells, source.key, config, now)
+        # Yesterday's OTR rows only show a date. Check the exact posting time on the detail page.
+        earliest = cutoff.astimezone(config.timezone).replace(hour=0, minute=0, second=0, microsecond=0)
+        if published_at is None or not earliest <= published_at <= now:
             continue
 
-        detail = _detail_from_url(raw_url, source.key, config)
+        try:
+            detail = _detail_from_url(raw_url, source.key, config)
+        except (requests.RequestException, ValueError):
+            detail = DetailPayload(None, "", "", [], [], None)
+        if source.site_name == "OTR" and detail.published_at is not None:
+            published_at = detail.published_at
+        if not cutoff <= published_at <= now:
+            continue
         body_text = detail.body_text
         summary = detail.summary or _first_sentences(body_text or title)
-        resolved_url = detail.resolved_url or raw_url
-        effective_published_at = _resolved_published_at(published_at, detail.published_at, cutoff=cutoff, now=now)
-        url = resolved_url
-        if source.site_name == "OTR":
-            promoted = _promote_external_url(detail.external_urls)
-            if promoted:
-                url = promoted
+        url = detail.resolved_url or raw_url
 
         items.append(
             CollectedItem(
@@ -303,14 +316,14 @@ def _collect_feed_fallback_table(
                 source_kind=source.source_kind,
                 title=title,
                 url=url,
-                published_at=effective_published_at,
+                published_at=published_at,
                 summary=summary,
                 body_text=body_text,
                 attachments=detail.attachments,
                 external_urls=detail.external_urls,
                 source_weight=source.source_weight,
                 fingerprint=_fingerprint(title, url, source.key),
-                metadata={"raw_url": raw_url},
+                metadata={"raw_url": raw_url, "detail_failed": detail.resolved_url is None},
             )
         )
         if len(items) >= config.max_source_items:
@@ -654,13 +667,20 @@ def _otr_detail(url: str, config: AppConfig) -> DetailPayload:
     response = _get(url, config)
     soup = BeautifulSoup(response.text[:700000], "html.parser")
     body_node = soup.select_one(".table-view") or soup.select_one(".board-view") or soup.select_one(".mb-board")
-    body_text = _node_text(body_node) if body_node is not None else ""
-    body_text = body_text.split("목록 댓글", 1)[0].strip()
-    body_text = body_text.split("Powered by MangBoard", 1)[0].strip()
-    attachments = _extract_attachment_urls(soup, response.url)
-    external_urls = _extract_external_urls(soup, response.url)
-    published_text = _extract_meta_content(soup, "article:published_time", "property")
-    published_at = _parse_datetime(published_text, config) or _extract_first_datetime(body_text, config)
+    if body_node is None:
+        raise ValueError("OTR 게시물 본문을 찾지 못했습니다.")
+    board = body_node
+    content = board.select_one(".content-box")
+    deadline = board.select_one("tr[id$='_tr_edate'] td")
+    posted = board.select_one("tr[id$='_tr_title'] td span:last-child")
+    published_at = _parse_datetime(posted.get_text(strip=True), config) if posted else None
+    body_text = _node_text(content) if content else _node_text(board).split("목록 댓글", 1)[0].strip()
+    if deadline and deadline.get_text(strip=True):
+        body_text = f"접수 마감 {deadline.get_text(strip=True)}. {body_text}".strip()
+    attachments = _extract_attachment_urls(board, response.url)
+    for image in board.select(".content-box img[src*='/uploads/']"):
+        attachments.append(urljoin(response.url, image["src"]))
+    external_urls = _extract_external_urls(board, response.url)
     summary = _first_sentences(body_text)
     return DetailPayload(
         published_at=published_at,
@@ -779,18 +799,19 @@ def _feed_listing_url(url: str) -> str:
 
 def _extract_board_row_datetime(
     cells: list[object],
-    row_text: str,
     source_key: str,
     config: AppConfig,
+    now: datetime,
 ) -> datetime | None:
-    cell_texts = [_normalize_whitespace(getattr(cell, "get_text")(" ", strip=True)) for cell in cells]
-    if source_key.startswith("emk_") and len(cell_texts) >= 4:
-        return _parse_datetime(cell_texts[3], config)
-    if source_key == "otr_notice" and len(cell_texts) >= 4:
-        return _parse_datetime(cell_texts[3], config)
-    if source_key == "otr_audition" and len(cell_texts) >= 6:
-        return _parse_datetime(cell_texts[5], config)
-    return _extract_first_datetime(_normalize_whitespace(row_text), config)
+    index = 5 if source_key == "otr_audition" else 3
+    if len(cells) <= index:
+        return None
+    value = _normalize_whitespace(cells[index].get_text(" ", strip=True))
+    if re.fullmatch(r"(?:[01]?\d|2[0-3]):[0-5]\d", value):
+        hour, minute = map(int, value.split(":"))
+        local = now.astimezone(config.timezone)
+        return local.replace(hour=hour, minute=minute, second=0, microsecond=0).astimezone(UTC)
+    return _parse_datetime(value, config)
 
 
 def _extract_angular_json_array(text: str, scope_name: str) -> list[dict[str, object]]:
@@ -825,14 +846,6 @@ def _extract_external_urls(soup: BeautifulSoup, base_url: str) -> list[str]:
     return list(dict.fromkeys(urls))
 
 
-def _promote_external_url(urls: list[str]) -> str | None:
-    for url in urls:
-        domain = _extract_domain(url)
-        if domain and not any(skip in domain for skip in ("google.com", "facebook.com", "instagram.com", "twitter.com", "mangboard.com")):
-            return url
-    return None
-
-
 def _extract_meta_content(soup: BeautifulSoup, key: str, attribute: str) -> str:
     tag = soup.find("meta", attrs={attribute: key})
     if tag and tag.get("content"):
@@ -861,7 +874,7 @@ def _parse_datetime(value: str, config: AppConfig) -> datetime | None:
     if not text:
         return None
     text = text.replace("작성일", "").strip()
-    if not any(separator in text for separator in ("-", ".", "/")):
+    if not re.search(r"\d{2,4}[./-]\d{1,2}[./-]\d{1,4}|\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4}", text):
         return None
     match = re.fullmatch(r"(\d{2})[./](\d{2})[./](\d{2})(?:\s+(\d{2}:\d{2}))?", text)
     if match:
@@ -869,7 +882,7 @@ def _parse_datetime(value: str, config: AppConfig) -> datetime | None:
         text = f"20{year}-{month}-{day}"
         if time_part:
             text += f" {time_part}"
-    text = text.replace(".", "-").replace("/", "-")
+    text = re.sub(r"^(\d{4})[./](\d{1,2})[./](\d{1,2})", r"\1-\2-\3", text)
     try:
         parsed = date_parser.parse(text, fuzzy=True)
     except (TypeError, ValueError, OverflowError):
@@ -944,6 +957,17 @@ def _fingerprint(title: str, url: str, source_key: str) -> str:
     return hashlib.sha1(payload.encode("utf-8")).hexdigest()
 
 
+def page_encoding(content: bytes) -> str:
+    # Several Korean publishers send Latin-1 HTTP defaults for EUC-KR / CP949 pages.
+    try:
+        content.decode("utf-8-sig")
+        return "utf-8-sig"
+    except UnicodeDecodeError:
+        if re.search(br"charset\s*=\s*['\"]?utf-?8", content[:8192], re.I):
+            return "utf-8"
+        return "cp949"
+
+
 def _get(url: str, config: AppConfig, **kwargs: object) -> requests.Response:
     last_error: Exception | None = None
     candidate_urls = _candidate_urls(url)
@@ -958,7 +982,7 @@ def _get(url: str, config: AppConfig, **kwargs: object) -> requests.Response:
                     **kwargs,
                 )
                 response.raise_for_status()
-                response.encoding = response.apparent_encoding or response.encoding
+                response.encoding = page_encoding(response.content)
                 content_type = (response.headers.get("content-type") or "").lower()
                 if "text/html" in content_type:
                     lowered = response.text[:12000].lower()
@@ -1004,5 +1028,5 @@ def _candidate_urls(url: str) -> list[str]:
 def _request_timeout_seconds(url: str, config: AppConfig) -> int:
     host = urlparse(url).netloc.lower().strip()
     if host in {"www.odmusical.com", "odmusical.com"}:
-        return max(config.request_timeout_seconds, 40)
+        return min(config.request_timeout_seconds, 8)
     return config.request_timeout_seconds
