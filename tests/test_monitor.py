@@ -118,14 +118,18 @@ class MonitorTests(unittest.TestCase):
         self.assertFalse(news._looks_relevant("겨울 축제 개막 축하공연", [], ["개막"]))
         self.assertTrue(news._looks_relevant("인기 드라마 원작 뮤지컬 개막", [], ["개막"]))
 
-    def test_mixed_calls_never_escape_through_reclassification(self):
+    def test_open_calls_stay_separate_even_after_model_reclassification(self):
         for text in ("남녀", "남·여", "여성 및 남성", "성별 무관 여성 가능", "여성 아역"):
             entry = item(f"[뮤지컬] {text} 앙상블 모집", "otr_audition")
             local = pipeline._local_assessment(entry, self.config, NOW)
             merged = pipeline._merge_assessment(entry, local, {
                 "keep": True, "relevant": True, "importance": 98, "category": "works_casting",
             })
-            self.assertFalse(merged.keep)
+            if "아역" in text:
+                self.assertFalse(merged.keep)
+            else:
+                self.assertTrue(merged.keep)
+                self.assertEqual(merged.category, "audition_open")
         entry = item("[뮤지컬] 성인 여성 앙상블 모집", "otr_audition")
         self.assertTrue(pipeline._triage_items(self.config, [entry], NOW)[0].keep)
 
@@ -135,7 +139,9 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(len(pipeline._select_news_items(self.config, triaged)), 4)
         entries.extend([item("연극 제작 지원사업 공모"), item("뮤지컬 제작사 업무협약"), item("뮤지컬 성인 여성 배우 모집")])
         results = pipeline._select_news_items(self.config, pipeline._triage_items(self.config, entries, NOW))
-        self.assertEqual([x.category for x in results], list(pipeline.OUTPUT_CATEGORY_ORDER))
+        self.assertEqual(len(results), 4)
+        self.assertTrue(all("뮤지컬" in x.title for x in results))
+        self.assertNotIn("audition", {x.category for x in results})
 
     def test_partial_model_failure_preserves_good_batches(self):
         entries = [item(f"뮤지컬 ‘작품{i}’ 개막") for i in range(19)]
@@ -171,7 +177,12 @@ class MonitorTests(unittest.TestCase):
             run = pipeline.run_pipeline(self.config)
             self.assertIn(article.title, (run / "index.html").read_text("utf8"))
             self.assertIn(pending.title, (run / "summary.md").read_text("utf8"))
-            self.assertNotIn(pending.title, (run / "message_digest.md").read_text("utf8"))
+            message = (run / "message_digest.md").read_text("utf8")
+            self.assertIn(pending.title, message)
+            self.assertIn("여성 배역 미확인", message)
+            digest = json.loads((run / "digest.json").read_text("utf8"))
+            self.assertFalse(digest["sections"])
+            self.assertEqual(digest["review_items"][0]["title"], pending.title)
             for path in run.glob("*.json"):
                 json.loads(path.read_text("utf8"))
 
@@ -205,3 +216,81 @@ class MonitorTests(unittest.TestCase):
         with patch.object(news.requests, "get", side_effect=[response, success]) as get, patch.object(news.time, "sleep"):
             self.assertEqual(news._fetch_news_feed(news.NewsQuery("stage", "", ""), 1), [])
             self.assertEqual(get.call_count, 2)
+
+    def test_adult_roles_and_audience_age_are_different(self):
+        entry = item("[뮤지컬] 창작 교육뮤지컬 배우 모집", "otr_audition",
+                     "접수 마감 2026-12-20. 출연료 회당 협의. 청소년 대상 학교 순회공연. "
+                     "지원자격 - 성인 남녀 배우 (극 중 청소년 역할) - 노래와 연기")
+        result = pipeline._triage_items(self.config, [entry], NOW)[0]
+        self.assertTrue(result.keep)
+        self.assertEqual(result.category, "audition_open")
+        self.assertIn("회당 협의", result.one_line_summary)
+        self.assertIn("성인 남녀", result.detail_bullets[0])
+        self.assertEqual(result.application_deadline, "2026-12-20")
+
+    def test_exclusions_apply_to_both_recommendation_and_review(self):
+        entries = [
+            item("뮤지컬 여성 오디션 합격자 발표", "otr_audition"),
+            item("뮤지컬 남성 배우 모집", "otr_audition"),
+            item("뮤지컬 남녀 아역 오디션", "otr_audition"),
+            item("뮤지컬 여성 배우 모집", "otr_audition", "접수 마감 2026-12-13."),
+            item("뮤지컬 배우 모집", "otr_audition", "접수 마감 2026-12-13."),
+            item("뮤지컬 오디션 남자 배우만 모집", "otr_audition", "남녀노소 관람 가능"),
+        ]
+        result = pipeline._triage_items(self.config, entries, NOW)
+        self.assertFalse(any(x.keep for x in result))
+        self.assertFalse(pipeline._review_calls(result))
+
+    def test_dates_and_musical_priority(self):
+        calls = [
+            item("연극 여성 모집", "otr_audition", "접수 마감 2026-12-15."),
+            item("뮤지컬 <달> 배우 모집", "otr_audition", "공연일 2026-12-15."),
+            item("뮤지컬 <별> 배우 모집", "otr_audition", "접수 마감 2026-12-17."),
+            item("뮤지컬 <해> 배우 모집", "otr_audition", "접수 마감 2026-12-16."),
+        ]
+        result = pipeline._triage_items(self.config, calls, NOW)
+        review = pipeline._review_calls(result)
+        self.assertEqual([x.application_deadline for x in review], ["2026-12-16", "2026-12-17", ""])
+
+    def test_news_auditions_use_a_separate_quota(self):
+        articles = [item("뮤지컬 ‘봄’ 여성 배우 모집"), item("뮤지컬 ‘달’ 캐스팅 공개"),
+                    item("뮤지컬 ‘해’ 캐스팅 발표"), item("뮤지컬 ‘별’ 해외 투어")]
+        self.config.max_news_items = 2
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            pipeline, "collect_items", return_value=([], {})
+        ), patch.object(pipeline, "collect_keyword_news", return_value=articles):
+            self.config.output_dir = Path(tmp)
+            run = pipeline.run_pipeline(self.config)
+            digest = json.loads((run / "digest.json").read_text("utf8"))
+            self.assertEqual(digest["sections"][0]["key"], "audition")
+            self.assertEqual(len(digest["news_items"]), 2)
+            self.assertIn("투어", (run / "message_digest.md").read_text("utf8"))
+
+    def test_kmusical_filters_non_cast_jobs(self):
+        soup = BeautifulSoup("""
+            <li><a href="/community/associations/recruit/1">뮤지컬 배우 모집</a><span>2026.12.14</span></li>
+            <li><a href="/community/associations/recruit/2">기획팀 모집</a><span>2026.12.14</span></li>
+        """, "html.parser")
+        page = BeautifulSoup("<article>여성 앙상블 오디션</article>", "html.parser")
+        source = next(s for s in sources.SOURCES if s.key == "kmusical")
+        with patch.object(sources, "_get_soup", side_effect=[soup, page]):
+            result = sources._collect_source(source, config=self.config, cutoff=NOW - timedelta(days=1), now=NOW)
+        self.assertEqual(len(result), 1)
+        self.assertIn("여성 앙상블", result[0].body_text)
+
+    def test_weekend_page_two_and_title_expansion(self):
+        table = """<table><tbody><tr><td>1</td><td><a href="?vid=42">[뮤지컬] 출연 배우 모..</a></td>
+            <td>팀</td><td></td><td>2026-12-30</td><td>2026-12-13</td><td>2</td>
+            </tr></tbody></table>"""
+        page1 = BeautifulSoup('<a class="btn-page-num" title="Page 2">2</a>', "html.parser")
+        page2 = BeautifulSoup(table, "html.parser")
+        detail = sources.DetailPayload(NOW - timedelta(hours=20), "", "", [], [],
+                                       "https://otr.co.kr/audition/?vid=42", "출연 배우 모집")
+        source = next(s for s in sources.SOURCES if s.key == "otr_audition")
+        with patch.object(sources, "_get_soup", side_effect=[page1, page2]), patch.object(
+            sources, "_detail_from_url", return_value=detail
+        ):
+            result = sources._collect_feed_fallback_table(
+                source, config=self.config, cutoff=NOW - timedelta(days=2), now=NOW
+            )
+        self.assertEqual(result[0].title, "[뮤지컬] 출연 배우 모집")

@@ -13,23 +13,24 @@ Performing Arts Monitor builds a daily Korean musical and performing arts digest
 - Uses RSS first where available, then falls back to HTML parsing.
 - Applies local scoring for source trust, recency, actionability, and tracked people or keyword hits.
 - Optionally uses Gemini for relevance filtering, category classification, semantic deduplication, importance judgment, and one-line summaries.
-- Adds a second chapter of keyword-based news briefs gathered from Google News RSS and filtered through the same selection rules.
-- Writes per-run output plus an HTML archive index.
+- Brings stage calls from the boards and news feeds together before selecting industry stories.
+- Writes a Telegram digest, an HTML archive, and JSON records for each run.
 
-## Current Audition Focus
+## Actor briefing
 
-- Keeps adult women-only stage audition notices.
-- Excludes child roles, mixed or men-only calls, and K-pop, dance-team, or model recruitment.
-- Prioritizes Seoul-area notices and renders audition timing, location or application route, and eligibility details as bullets.
+- Start with female roles, followed by mixed and gender-neutral calls. Within each group, musicals come first, then earlier known application dates. The monitor keeps plays and opera as secondary options. A match does not establish individual eligibility.
+- A call for adult actors to play teenagers can qualify. Exclude male-only or child-only roles, unrelated entertainment recruiting, result notices and past deadlines. The filter uses explicit full dates and compares calendar days in the configured timezone. Always check the original notice for the cutoff time, age, vocal range and other requirements.
+- Calls include the application deadline, pay, audition venue or performance region, preparation and application route when these can be identified in the source text.
+- Musical notices without enough text to establish a female role appear separately in Telegram, HTML and `digest.json` under `review_items`. This list is capped at the configured total item limit. The complete review list is in `summary.md`. Posters are not OCR processed.
+- Up to eight recommendations and notices are shown by default, plus the review list and four industry stories. Calls found through news searches do not use the industry quota.
+- The news selector prioritizes musicals and different topics, including casting changes, production development, tours, opening schedules and audience demand. The topic count covers eligible musical headlines after filtering and deduplication. It describes the collected sample for this run only.
 
 ## Collection and verification
 
-- OTR time-only rows use the local run date. The posting time on the detail page takes precedence over the date in the listing. Application deadlines are separate.
-- Poster-only calls without a confirmed female role appear in the review list in `summary.md`. The digest does not treat them as eligible. The monitor does not perform OCR.
-- News searches cover stage auditions, grants and open calls, musicals, female roles, production companies and stage developments. Custom searches use the tracked keyword and people settings.
-- The default news limit is four. Each available category gets a slot first, then the remaining slots go to the highest-ranked distinct stories. An inaccessible article with a strong headline may be shown with a warning and a link.
-- The collector reads UTF-8 and Korean CP949/EUC-KR pages. Both chapters appear in the HTML archive. Long Telegram messages are split to preserve source links.
-- Check `run_metadata.json` for source failures and actual Gemini/local classification counts. A failed model batch falls back to local processing. The summary also counts articles available only as headlines.
+- OTR reads up to three listing pages when needed. The posting time on the detail page takes precedence over the date in the listing. Application deadlines are separate.
+- Searches include production companies, auditions, female roles, grants, creative development, musical theatre and other stage news. Custom searches use the tracked keyword and people settings.
+- An inaccessible article with a strong headline may appear with a warning and a link. The collector reads UTF-8 and Korean CP949/EUC-KR pages. Long Telegram messages are split to preserve source links.
+- Check `run_metadata.json` for source failures, `musical_news_topics`, review count and actual Gemini/local classification counts. A failed model batch falls back to local processing.
 
 ## Quick Start
 
@@ -60,10 +61,10 @@ Each run writes to `output/YYYYMMDD-HHMMSS/`.
 
 - `raw_items.json`: all collected raw items
 - `triaged_items.json`: Gemini or heuristic triage results
-- `selected_items.json`: final selected representatives
+- `selected_items.json`: recommended calls and notices, including calls found in news searches
 - `news_raw_items.json`: keyword-news raw items
 - `news_triaged_items.json`: keyword-news triage results
-- `news_selected_items.json`: final selected keyword-news items
+- `news_selected_items.json`: selected industry news, excluding calls
 - `digest.json`: machine-readable digest
 - `message_digest.md`: Telegram-friendly digest
 - `summary.md`: run summary
@@ -100,6 +101,7 @@ The root `output/index.html` file lists recent runs as a lightweight archive pag
 The initial MVP collects from:
 
 - EMK
+- [Korea Musical Theatre Association recruitment board](https://kmusical.kr/community/associations/recruit)
 - OTR auditions, support programs and notices
 - OD Musical
 - Shownote

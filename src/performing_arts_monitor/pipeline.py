@@ -3,7 +3,8 @@ from __future__ import annotations
 import html
 import json
 import re
-from datetime import UTC, datetime, timedelta
+from collections import Counter
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
@@ -146,74 +147,15 @@ GENERIC_WORK_TITLES = {
     "시놉시스",
     "공지",
 }
-SOFT_SOURCE_ERROR_KEYS = {
-    "od_notice",
-    "od_news",
-}
+AUDITION_CATEGORIES = ("audition", "audition_open")
 OUTPUT_CATEGORY_ORDER = (
-    "audition",
+    *AUDITION_CATEGORIES,
     "support",
     "works_casting",
     "company_news",
 )
 OUTPUT_CATEGORY_SET = set(OUTPUT_CATEGORY_ORDER)
 UNCONFIRMED_ROLE = "여성 배역·여성 모집 신호가 없는 오디션은 현재 모니터 대상에서 제외"
-AUDITION_WHEN_HINTS = (
-    "접수",
-    "지원",
-    "마감",
-    "오디션",
-    "일정",
-    "서류",
-    "실기",
-    "합격",
-    "발표",
-)
-AUDITION_WHERE_HINTS = (
-    "장소",
-    "오디션 장소",
-    "접수처",
-    "접수 링크",
-    "지원 링크",
-    "구글폼",
-    "온라인",
-    "이메일",
-    "연습실",
-    "스튜디오",
-    "센터",
-    "극장",
-    "아트홀",
-)
-AUDITION_CONDITION_HINTS = (
-    "지원 자격",
-    "지원자격",
-    "응시 자격",
-    "응시자격",
-    "모집 부문",
-    "모집부문",
-    "모집 배역",
-    "모집배역",
-    "제출",
-    "준비",
-    "필수",
-    "경력",
-    "연령",
-    "나이",
-    "성별",
-    "보컬",
-    "댄스",
-    "연기",
-    "프로필",
-    "자유곡",
-    "지정곡",
-    "지정대사",
-    "영상 제출",
-)
-DATE_PATTERN = re.compile(
-    r"(?:\d{4}[./-]\s*\d{1,2}[./-]\s*\d{1,2}(?:\([^)]{0,8}\))?(?:\s*(?:오전|오후)?\s*\d{1,2}:\d{2})?"
-    r"|\d{1,2}월\s*\d{1,2}일(?:\([^)]{0,8}\))?(?:\s*(?:오전|오후)?\s*\d{1,2}:\d{2})?"
-    r"|\d{1,2}/\d{1,2}(?:\s*(?:오전|오후)?\s*\d{1,2}:\d{2})?)"
-)
 EMAIL_PATTERN = re.compile(r"\b[0-9A-Za-z._%+-]+@[0-9A-Za-z.-]+\.[A-Za-z]{2,}\b")
 CHILD_ROLE_EXCLUDE_TERMS = (
     "아역",
@@ -324,8 +266,6 @@ def run_pipeline(config: AppConfig) -> Path:
     raw_items, source_errors = collect_items(config=config, start_utc=start_utc, now=now_utc)
     triage_stats: dict[str, int] = {}
     triaged_items = _triage_items(config, raw_items, now_utc, triage_stats)
-    selected_items = _select_items(config, triaged_items)
-    sections = _build_sections(selected_items)
 
     news_raw_items: list[CollectedItem] = []
     try:
@@ -333,14 +273,37 @@ def run_pipeline(config: AppConfig) -> Path:
     except Exception as exc:  # pragma: no cover - resilience path
         source_errors["keyword_news"] = str(exc)
     news_triaged_items = _triage_items(config, news_raw_items, now_utc, triage_stats)
+    # Calls found through a press release belong with auditions, not in the news quota.
+    calls = [item for item in news_triaged_items if item.category in AUDITION_CATEGORIES]
+    candidates = [*triaged_items, *calls]
+    selected_items = _select_items(config, candidates)
+    for notice in selected_items:
+        if notice.source_kind != "official_news" or notice.one_line_summary != "세부 내용은 원문에서 확인해 주세요.":
+            continue
+        headline = re.sub(r"^\[[^]]+\]\s*", "", notice.title)
+        same_story = next((article for article in news_triaged_items if article.keep and article.title == headline), None)
+        if same_story and same_story.body_text:
+            notice.one_line_summary = same_story.one_line_summary
+    sections = _build_sections(selected_items)
     official_urls = {item.canonical_url for item in selected_items}
     official_keys = {item.duplicate_key for item in selected_items}
-    news_selected_items = _select_news_items(config, [
+    news_candidates = [
         item for item in news_triaged_items
-        if item.canonical_url not in official_urls and item.duplicate_key not in official_keys
-    ])
+        if item.category not in AUDITION_CATEGORIES
+        and item.canonical_url not in official_urls and item.duplicate_key not in official_keys
+    ]
+    news_selected_items = _select_news_items(config, news_candidates)
 
-    digest = _build_digest(config, sections, news_selected_items, now_utc, source_errors)
+    review_items = _review_calls(triaged_items)[:config.max_total_items]
+    digest = _build_digest(config, sections, news_selected_items, now_utc, source_errors, review_items)
+    topics = Counter(
+        _news_topic(item) for item in news_candidates
+        if item.keep and "뮤지컬" in item.title and item.final_score >= config.news_score_threshold
+        and "티켓오픈" not in item.secondary_tags
+    )
+    if len(topics) >= 2:
+        top = " · ".join(f"{topic} {count}건" for topic, count in topics.most_common(3))
+        digest.intro += f"\n\n뮤지컬 기사 {topics.total()}건 중 주요 주제 → {top}"
     message_digest = _render_message_digest(digest, config.timezone, source_errors)
 
     _write_json(
@@ -414,6 +377,8 @@ def run_pipeline(config: AppConfig) -> Path:
             "raw_item_count": len(raw_items),
             "triaged_item_count": len(triaged_items),
             "selected_item_count": len(selected_items),
+            "review_item_count": len(review_items),
+            "musical_news_topics": dict(topics),
             "news_raw_item_count": len(news_raw_items),
             "news_triaged_item_count": len(news_triaged_items),
             "news_selected_item_count": len(news_selected_items),
@@ -548,6 +513,12 @@ def _merge_assessment(
     if item.metadata.get("headline_only"):
         one_line_summary = "기사 본문을 확인하지 못했습니다. 제목과 원문 링크만 제공합니다."
         watch_point = ""
+    deadline = ""
+    if category in AUDITION_CATEGORIES:
+        deadline = _application_deadline(item)
+        category = "audition_open" if _is_open_call(item) else "audition"
+        one_line_summary = _audition_summary(item, deadline)
+        watch_point = ""
     detail_bullets = _detail_bullets(item, category)
 
     exclude_reason = ""
@@ -556,7 +527,13 @@ def _merge_assessment(
         if not exclude_reason:
             exclude_reason = local["exclude_reason"]
     profile_exclusion_reason = _audition_profile_exclusion_reason(item, category)
-    if item.metadata.get("detail_failed") and category in {"audition", "support"}:
+    if category in AUDITION_CATEGORIES and item.metadata.get("headline_only"):
+        keep = False
+        exclude_reason = "기사 본문 미확인"
+    elif deadline and deadline < local["today"]:
+        keep = False
+        exclude_reason = "접수 기한 경과"
+    elif item.metadata.get("detail_failed") and category in {*AUDITION_CATEGORIES, "support"}:
         keep = False
         exclude_reason = "상세 페이지 확인 실패"
     elif profile_exclusion_reason:
@@ -600,6 +577,7 @@ def _merge_assessment(
         mentioned_works=mentioned_works,
         mentioned_organizations=mentioned_orgs,
         detail_bullets=detail_bullets,
+        application_deadline=deadline,
     )
 
 
@@ -648,7 +626,6 @@ def _local_assessment(
     if any(term in headline_text for term in ("마무리", "폐막", "성료", "종료")):
         watch_point = ""
     one_line_summary = _heuristic_summary(item)
-    detail_bullets = _detail_bullets(item, category)
     audition_profile = _audition_profile_signals(text)
 
     age_hours = max((now_utc - item.published_at).total_seconds() / 3600.0, 0.0)
@@ -692,7 +669,9 @@ def _local_assessment(
         keyword_boost = min(keyword_boost + 2.0, 8.0)
     profile_boost = 0.0
     if category == "audition":
-        if audition_profile["female_hits"]:
+        if "뮤지컬" in headline_text:
+            profile_boost += 6.0
+        if audition_profile["female_hits"] or _is_open_call(item):
             profile_boost += min(4.5 + max(audition_profile["female_hits"] - 1, 0) * 1.0, 7.0)
         if audition_profile["seoul_hits"]:
             profile_boost += min(3.0 + max(audition_profile["seoul_hits"] - 1, 0) * 0.5, 4.0)
@@ -700,10 +679,6 @@ def _local_assessment(
             profile_boost += min(audition_profile["structured_hits"] * 0.8, 2.5)
         if audition_profile["non_seoul_hits"] and not audition_profile["seoul_hits"]:
             profile_boost -= 2.5
-        if audition_profile["male_hits"]:
-            profile_boost -= 5.0
-        if audition_profile["child_hits"]:
-            profile_boost -= 12.0
         if audition_profile["genre_exclude_hits"]:
             profile_boost -= 10.0
     content_richness = min(len(item.body_text) / 700.0, 1.0) * 4.0
@@ -713,8 +688,8 @@ def _local_assessment(
     if "티켓오픈" in secondary_tags:
         low_signal_penalty = min(24.0, low_signal_penalty + (2.0 if headline_people else 6.0))
     status_penalty = min(_count_hits(headline_text, STATUS_TERMS) * 3.0, 9.0)
-    if "합격발표" in secondary_tags:
-        status_penalty = max(0.0, status_penalty - 4.0)
+    if category == "audition" and _application_deadline(item):
+        status_penalty = 0.0
 
     local_score = round(
         max(
@@ -759,13 +734,13 @@ def _local_assessment(
     relevance_confidence = round(min(1.0, 0.35 + (local_score / 100.0) * 0.65), 2)
     return {
         "category": category,
+        "today": now_utc.astimezone(config.timezone).date().isoformat(),
         "secondary_tags": secondary_tags,
         "mentioned_people": matched_people,
         "mentioned_works": mentioned_works,
         "mentioned_organizations": mentioned_orgs,
         "watch_point": watch_point,
         "one_line_summary": one_line_summary,
-        "detail_bullets": detail_bullets,
         "local_score": local_score,
         "score_threshold": threshold,
         "candidate_threshold": candidate_threshold,
@@ -776,13 +751,32 @@ def _local_assessment(
     }
 
 
+def _call_order(item: TriagedItem) -> tuple:
+    return ("뮤지컬" not in item.title, item.application_deadline or "9999", -item.final_score)
+
+
+def _review_calls(items: list[TriagedItem]) -> list[TriagedItem]:
+    return sorted([
+        item for item in items
+        if item.category in AUDITION_CATEGORIES and item.exclude_reason == UNCONFIRMED_ROLE
+        and ("뮤지컬" in item.title or item.source_key in {"kmusical", "emk_audition", "od_notice", "snco_audition"})
+    ], key=_call_order)
+
+
 def _select_items(config: AppConfig, triaged_items: list[TriagedItem]) -> list[TriagedItem]:
     strict_candidates = [
-        item
-        for item in triaged_items
-        if item.keep and item.final_score >= config.score_threshold and item.category in OUTPUT_CATEGORY_SET
+        item for item in triaged_items
+        if item.keep and item.category in OUTPUT_CATEGORY_SET
+        and (item.category in AUDITION_CATEGORIES or item.final_score >= config.score_threshold)
     ]
-    strict_candidates.sort(key=lambda item: (item.final_score, item.published_at), reverse=True)
+    strict_candidates.sort(key=lambda item: (
+        0 if item.category in AUDITION_CATEGORIES else 1,
+        _call_order(item) if item.category in AUDITION_CATEGORIES else (-item.final_score, -item.published_at.timestamp()),
+    ))
+    unique = {}
+    for item in strict_candidates:
+        unique.setdefault(item.duplicate_key, item)
+    strict_candidates = list(unique.values())
 
     by_category = {key: [] for key in OUTPUT_CATEGORY_ORDER}
     for item in strict_candidates:
@@ -805,7 +799,7 @@ def _select_items(config: AppConfig, triaged_items: list[TriagedItem]) -> list[T
         if item.fingerprint in selected_ids:
             continue
         category_items = [selected_item for selected_item in selected if selected_item.category == item.category]
-        if len(category_items) >= config.max_items_per_category:
+        if item.category not in AUDITION_CATEGORIES and len(category_items) >= config.max_items_per_category:
             continue
         selected.append(item)
         selected_ids.add(item.fingerprint)
@@ -813,7 +807,7 @@ def _select_items(config: AppConfig, triaged_items: list[TriagedItem]) -> list[T
             break
 
     if selected:
-        return sorted(selected, key=lambda item: (OUTPUT_CATEGORY_ORDER.index(item.category), -item.final_score))
+        return sorted(selected, key=lambda item: OUTPUT_CATEGORY_ORDER.index(item.category))
 
     fallback_threshold = max(45.0, config.score_threshold - 8.0)
     fallback_candidates = [
@@ -854,40 +848,54 @@ def _select_items(config: AppConfig, triaged_items: list[TriagedItem]) -> list[T
     return sorted(fallback_selected, key=lambda item: (OUTPUT_CATEGORY_ORDER.index(item.category), -item.final_score))
 
 
+def _news_topic(item: TriagedItem) -> str:
+    headline = item.title.replace(" ", "")
+    for label, terms in (
+        ("캐스팅·변경", ("캐스팅", "합류", "출연", "교체", "취소", "하차")),
+        ("해외·투어", ("해외진출", "수출", "내한", "투어", "순회", "라이선스")),
+        ("개발·제작", ("쇼케이스", "리딩", "낭독", "개발", "공동제작", "라인업", "무대화")),
+        ("시장·관객", ("관객", "매출", "흥행", "예매", "매진", "돌파", "시장", "1000번")),
+        ("공연 일정", ("개막", "초연", "재연", "시즌", "공연연장", "폐막", "마무리")),
+    ):
+        if any(term in headline for term in terms):
+            return label
+    return "작품 소식" if item.category == "works_casting" else item.category_label
+
+
 def _select_news_items(config: AppConfig, triaged_items: list[TriagedItem]) -> list[TriagedItem]:
-    strict_candidates = [
-        item
-        for item in triaged_items
-        if item.keep
-        and item.final_score >= config.news_score_threshold
-        and item.category in OUTPUT_CATEGORY_SET
-        and ("티켓오픈" not in item.secondary_tags or bool(item.mentioned_people))
-    ]
-    candidates = strict_candidates or [
+    candidates = [
         item for item in triaged_items
         if item.keep and item.category in OUTPUT_CATEGORY_SET
-        and item.final_score >= max(44.0, config.news_score_threshold - 4.0)
+        and item.category not in AUDITION_CATEGORIES
         and ("티켓오픈" not in item.secondary_tags or bool(item.mentioned_people))
     ]
-    candidates.sort(key=lambda item: (item.final_score, item.published_at), reverse=True)
-    # Reserve one place per represented topic, then use the remaining space for the best stories.
+    strict = [item for item in candidates if item.final_score >= config.news_score_threshold]
+    candidates = strict or [item for item in candidates if item.final_score >= max(44.0, config.news_score_threshold - 4)]
+    candidates.sort(key=lambda item: (
+        _news_topic(item) not in {"작품 소식", item.category_label},
+        bool(item.body_text), item.final_score, item.published_at,
+    ), reverse=True)
     selected = []
-    for category in OUTPUT_CATEGORY_ORDER:
-        first = next((item for item in candidates if item.category == category), None)
-        if first:
-            selected.append(first)
-    seen = {item.fingerprint for item in selected}
-    works = {work for item in selected if item.category == "works_casting" for work in _extract_work_titles(item.title)}
-    for item in candidates:
-        if item.fingerprint in seen:
-            continue
-        if item.category == "works_casting":
-            titles = set(_extract_work_titles(item.title))
-            if titles & works:
-                continue
-            works.update(titles)
-        selected.append(item)
-    return selected[:config.max_news_items]
+    topics = set()
+    works = set()
+    urls = set()
+    for musical_only in (True, False):
+        pool = [item for item in candidates if ("뮤지컬" in item.title) == musical_only]
+        for distinct_topics in (True, False):
+            for item in pool:
+                if len(selected) >= config.max_news_items:
+                    return selected
+                topic = _news_topic(item)
+                if item.canonical_url in urls or (distinct_topics and topic in topics):
+                    continue
+                titles = set(_extract_work_titles(item.title))
+                if titles & works:
+                    continue
+                selected.append(item)
+                topics.add(topic)
+                works.update(titles)
+                urls.add(item.canonical_url)
+    return selected
 
 
 def _build_sections(items: list[TriagedItem]) -> list[DigestSection]:
@@ -896,7 +904,10 @@ def _build_sections(items: list[TriagedItem]) -> list[DigestSection]:
         category_items = [item for item in items if item.category == category]
         if not category_items:
             continue
-        category_items.sort(key=lambda item: (item.final_score, item.published_at), reverse=True)
+        if category in AUDITION_CATEGORIES:
+            category_items.sort(key=_call_order)
+        else:
+            category_items.sort(key=lambda item: (item.final_score, item.published_at), reverse=True)
         sections.append(
             DigestSection(
                 key=category,
@@ -913,45 +924,37 @@ def _build_digest(
     news_items: list[TriagedItem],
     now_utc: datetime,
     source_errors: dict[str, str],
+    review_items: list[TriagedItem],
 ) -> DigestRun:
     local_now = now_utc.astimezone(config.timezone)
-    title = f"{local_now.strftime('%Y-%m-%d')} 한국 뮤지컬/공연예술 모니터"
-    intro = _build_intro(sections, news_items, source_errors)
+    title = f"{local_now:%Y-%m-%d} 뮤지컬 오디션과 업계 소식"
+    count = sum(len(section.items) for section in sections if section.key in AUDITION_CATEGORIES)
+    others = sum(len(section.items) for section in sections) - count
+    intro = f"오디션 {count}건 · 자격 확인 {len(review_items)}건 · 업계 뉴스 {len(news_items)}건 · 공지 {others}건"
+    if source_errors:
+        intro += " (일부 수집 실패)"
     return DigestRun(
         title=title,
         intro=intro,
         sections=sections,
         news_items=news_items,
+        review_items=review_items,
         generated_at=now_utc,
     )
 
 
-def _build_intro(
-    sections: list[DigestSection],
-    news_items: list[TriagedItem],
-    source_errors: dict[str, str],
-) -> str:
-    visible_source_errors = _visible_source_errors(
-        source_errors,
-        has_selected_content=bool(sections or news_items),
-    )
-    monitor_total = sum(len(section.items) for section in sections)
-    news_total = len(news_items)
-    if monitor_total == 0 and news_total == 0:
-        if visible_source_errors:
-            return "오늘은 선별 항목이 없었고 일부 소스 수집에 실패했습니다."
-        return "오늘은 기준 점수를 넘는 공식 공지나 업계 동향이 많지 않았습니다."
+def _display_sections(digest: DigestRun) -> list[DigestSection]:
+    sections = [section for section in digest.sections if section.key in AUDITION_CATEGORIES]
+    if digest.review_items:
+        sections.append(DigestSection("review", "여성 배역 미확인 · 원문 확인", digest.review_items))
+    if digest.news_items:
+        sections.append(DigestSection("news", "뮤지컬·공연계 흐름", digest.news_items))
+    sections.extend(section for section in digest.sections if section.key not in AUDITION_CATEGORIES)
+    return sections
 
-    parts: list[str] = []
-    if monitor_total:
-        monitor_parts = [f"{section.label} {len(section.items)}건" for section in sections]
-        parts.append(f"공식 모니터에서 {', '.join(monitor_parts)}")
-    if news_total:
-        parts.append(f"키워드 뉴스 {news_total}건")
-    joined = parts[0] if len(parts) == 1 else f"{parts[0]}과 {parts[1]}"
-    if visible_source_errors:
-        return f"오늘은 {joined}을 추렸고 일부 소스 수집 오류가 있었습니다."
-    return f"오늘은 {joined}을 추렸습니다."
+
+def _display_title(item: TriagedItem, section: str) -> str:
+    return f"[{_news_topic(item)}] {item.title}" if section == "news" else item.title
 
 
 def _render_message_digest(
@@ -959,50 +962,22 @@ def _render_message_digest(
     timezone: ZoneInfo,
     source_errors: dict[str, str],
 ) -> str:
-    visible_source_errors = _visible_source_errors(
-        source_errors,
-        has_selected_content=bool(digest.sections or digest.news_items),
-    )
-    lines = [f"# {digest.title}", "", digest.intro]
-    lines.append("")
-    lines.append("## 챕터 1. 공식 모니터")
-    if not digest.sections:
-        lines.append("- 선별 항목 없음")
-    for section in digest.sections:
-        lines.append("")
-        lines.append(f"### {section.label}")
+    lines = [f"# {digest.title}", "", digest.intro, ""]
+    for section in _display_sections(digest):
+        lines.append(f"## {section.label}")
         for item in section.items:
-            lines.append(f"- **{item.title}**")
-            lines.append(f"  요약: {item.one_line_summary}")
-            for bullet in item.detail_bullets:
-                lines.append(f"  - {bullet}")
-            if item.watch_point:
-                lines.append(f"  체크: {item.watch_point}")
-            lines.append(
-                f"  출처: {item.site_name} | {item.published_at.astimezone(timezone).strftime('%Y-%m-%d')}"
-            )
-            lines.append(f"  링크: {item.canonical_url}")
-            lines.append("")
-    if digest.news_items:
-        lines.append("")
-        lines.append("## 챕터 2. 키워드 뉴스 브리프")
-        for item in digest.news_items:
-            lines.append(f"- **[{item.category_label}] {item.title}**")
-            lines.append(f"  요약: {item.one_line_summary}")
-            for bullet in item.detail_bullets:
-                lines.append(f"  - {bullet}")
-            if item.watch_point:
-                lines.append(f"  체크: {item.watch_point}")
-            lines.append(
-                f"  출처: {item.site_name} | {item.published_at.astimezone(timezone).strftime('%Y-%m-%d')}"
-            )
-            lines.append(f"  링크: {item.canonical_url}")
-            lines.append("")
-    if visible_source_errors:
-        lines.append("")
+            lines.append(f"- **{_display_title(item, section.key)}**")
+            lines.append(f"  {item.one_line_summary}")
+            if section.key != "review":
+                for bullet in item.detail_bullets:
+                    lines.append(f"  - {bullet}")
+                if item.watch_point and section.key != "news":
+                    lines.append(f"  체크: {item.watch_point}")
+                lines.append(f"  출처: {item.site_name} | {item.published_at.astimezone(timezone):%Y-%m-%d}")
+            lines.extend((f"  링크: {item.canonical_url}", ""))
+    if source_errors:
         lines.append("## 수집 상태")
-        for key in sorted(visible_source_errors):
-            lines.append(f"- {key}: 수집 실패")
+        lines.extend(f"- {key}: 수집 실패" for key in sorted(source_errors))
     return "\n".join(lines).strip() + "\n"
 
 
@@ -1032,14 +1007,14 @@ def _render_summary(
         f"- 분류 방식 및 건수: Gemini {triage_stats.get('gemini', 0)}건, 로컬 {triage_stats.get('local', 0)}건",
         f"- 본문 미확인 뉴스: {sum(bool(i.metadata.get('headline_only')) for i in news_raw_items)}건",
         f"- 텔레그램 전송: `{telegram_metadata.get('sent', False)}`",
-        f"- 챕터 1 원시 아이템: `{len(raw_items)}`",
-        f"- 챕터 1 분류 아이템: `{len(triaged_items)}`",
-        f"- 챕터 1 선별 아이템: `{len(selected_items)}`",
-        f"- 챕터 2 뉴스 원시 아이템: `{len(news_raw_items)}`",
-        f"- 챕터 2 뉴스 분류 아이템: `{len(news_triaged_items)}`",
-        f"- 챕터 2 뉴스 선별 아이템: `{len(news_selected_items)}`",
+        f"- 게시판 수집: `{len(raw_items)}`",
+        f"- 게시판 분류: `{len(triaged_items)}`",
+        f"- 오디션·공지 선별: `{len(selected_items)}`",
+        f"- 뉴스 수집: `{len(news_raw_items)}`",
+        f"- 뉴스 분류: `{len(news_triaged_items)}`",
+        f"- 업계 뉴스 선별: `{len(news_selected_items)}`",
         "",
-        "## 챕터 1 현황",
+        "## 오디션·공지 현황",
     ]
     for section in sections:
         lines.append(f"- {section.label}: {len(section.items)}건")
@@ -1047,21 +1022,17 @@ def _render_summary(
         lines.append("- 선별된 항목 없음")
 
     lines.append("")
-    lines.append("## 챕터 2 현황")
+    lines.append("## 뮤지컬·공연계 흐름")
     if news_selected_items:
         for item in news_selected_items:
-            lines.append(f"- {item.category_label}: {item.title}")
+            lines.append(f"- {_news_topic(item)}: {item.title}")
     else:
         lines.append("- 선별된 뉴스 없음")
 
     lines.append("")
-    pending = [
-        item for item in triaged_items
-        if item.category == "audition" and item.attachments
-        and item.exclude_reason == UNCONFIRMED_ROLE
-    ]
+    pending = _review_calls(triaged_items)
     if pending:
-        lines.append("## 지원 자격 미확인 · 첨부 자료 확인 필요")
+        lines.append("## 여성 배역 미확인 · 원문 확인 목록")
         lines.extend(f"- {html.escape(item.title)} — {item.url}" for item in pending)
         lines.append("")
     lines.append("## 수집 오류")
@@ -1091,12 +1062,13 @@ def _render_summary(
 
 
 def _detail_bullets(item: CollectedItem, category: str) -> list[str]:
-    if category != "audition":
+    if category not in AUDITION_CATEGORIES:
         return []
     return _audition_detail_bullets(item)
 
 
 def _audition_profile_signals(text: str) -> dict[str, int]:
+    text = re.sub(r"참여자|기여자|수여자|남녀노소", "", text)
     text = re.sub(r"[\s·,./&ㆍ]+", "", text)
     text = re.sub(r"(?:어린이|청소년)(?:관객|대상공연|대상뮤지컬|대상연극)", "", text)
     return {
@@ -1114,176 +1086,90 @@ def _audition_profile_signals(text: str) -> dict[str, int]:
     }
 
 
-def _audition_profile_exclusion_reason(item: CollectedItem, category: str) -> str:
-    if category != "audition":
-        return ""
+def _application_deadline(item: CollectedItem) -> str:
+    # Only explicit application deadlines, never the performance or rehearsal date.
+    for text in (item.body_text, item.title, item.summary):
+        match = re.search(
+            r"(?:접수|신청|지원|서류)\s*(?:마감(?:일|날짜)?|기간[^~∼]{0,35}[~∼])\s*[\]:：\-]?\s*"
+            r"(20\d{2})\s*[년./-]\s*(\d{1,2})\s*[월./-]\s*(\d{1,2})(?!\d)", text,
+        )
+        if match:
+            try:
+                return date(*map(int, match.groups())).isoformat()
+            except ValueError:
+                continue
+    return ""
 
-    profile = _audition_profile_signals(" ".join([item.title, item.summary, item.body_text]))
-    if profile["child_hits"]:
-        return "아역·청소년 대상 오디션은 현재 모니터 대상에서 제외"
+
+def _is_open_call(item: CollectedItem) -> bool:
+    text = re.sub(r"[\s·,./&ㆍ]+", "", f"{item.title} {item.body_text} {item.summary}").replace("남녀노소", "")
+    return bool(re.search(
+        r"남녀|남여|남[및과]여|성별[:：]?(?:무관|제한없|불문)|젠더프리|"
+        r"남(?:성|자|배우|\d+명)(?:및|과)?여(?:성|자|배우|\d+명)|"
+        r"여(?:성|자|배우|\d+명)(?:및|와)?남(?:성|자|배우|\d+명)", text,
+    ) or (re.search(r"여(?:성|자|배우|\d+명)", item.title) and re.search(r"남(?:성|자|배우|\d+명)", item.title)))
+
+
+def _audition_profile_exclusion_reason(item: CollectedItem, category: str) -> str:
+    if category not in AUDITION_CATEGORIES:
+        return ""
+    title = re.sub(r"\s+", "", item.title)
+    if re.search(r"합격자|결과발표|최종결과|마감안내|접수종료|모집완료|마감되었습니다|\(마감\)|\[마감\]", title):
+        return "결과 발표 또는 마감 공지"
+    text = " ".join([item.title, item.summary, item.body_text])
+    profile = _audition_profile_signals(text)
+    if item.source_kind == "news_search" and not re.search(
+        r"모집|공모|공고|접수|오디션(?:실시|개최|진행)|캐스팅콜", title
+    ):
+        return "모집 여부가 확인되지 않은 오디션 보도"
     if profile["genre_exclude_hits"]:
         return "K-pop·댄스팀·모델 계열 모집은 현재 모니터 대상에서 제외"
+    if re.search(r"남성만|남자만|남성전용|남자배우만|남성배우만|남자배우단독", re.sub(r"\s+", "", text)):
+        return "남성 전용 모집"
+    adult = re.search(r"성인\s*(?:남녀|남여|여성|여자|여배우|배우|앙상블)|만\s*(?:1[89]|[2-5]\d)\s*세\s*이상", text)
+    if re.search(r"아역만|아역전용|아역배우만|미성년자만|청소년만", title):
+        return "아역·청소년 전용 모집"
+    if profile["child_hits"] and not adult:
+        return "아역·청소년 대상 오디션은 현재 모니터 대상에서 제외"
+    if _is_open_call(item):
+        return ""
     if profile["male_hits"]:
-        return "남성 배역이 함께 포함된 오디션은 현재 모니터 대상에서 제외"
+        return "남성 배역 모집 또는 여성 배역 미확인"
     if not profile["female_hits"]:
         return UNCONFIRMED_ROLE
     return ""
 
 
+def _audition_summary(item: CollectedItem, deadline: str) -> str:
+    parts = [f"접수 마감 {deadline}" if deadline else "접수 기한은 원문 확인"]
+    pay = re.search(r"출연료\s*[:：]?\s*([^\n]{2,65}?)(?:\.(?:\s|$)|\s+\d+\.\s|$)", item.body_text)
+    if pay:
+        parts.append(f"출연료 {pay.group(1).strip()}")
+    return " · ".join(parts)
+
+
 def _audition_detail_bullets(item: CollectedItem) -> list[str]:
-    combined_text = _combined_text(item)
-    when_text = _extract_audition_fact(
-        combined_text,
-        AUDITION_WHEN_HINTS,
-        require_date=True,
-        fallback="원문에서 접수·실기 일정을 확인해 주세요.",
-    )
-    where_text = _extract_audition_where(item, combined_text)
-    condition_text = _extract_audition_fact(
-        combined_text,
-        AUDITION_CONDITION_HINTS,
-        fallback="지원 자격과 제출물은 원문 공고 확인이 필요합니다.",
-    )
-    return [
-        f"언제: {when_text}",
-        f"어디서: {where_text}",
-        f"조건: {condition_text}",
-    ]
-
-
-def _extract_audition_where(item: CollectedItem, text: str) -> str:
-    email_match = EMAIL_PATTERN.search(text)
-    if email_match:
-        return f"이메일 접수 ({email_match.group(0)})"
-
-    where_text = _extract_audition_fact(
-        text,
-        AUDITION_WHERE_HINTS,
-        fallback="원문 공고 링크에서 장소나 접수처를 확인해 주세요.",
-    )
-    if "원문 공고 링크" not in where_text:
-        return where_text
-
-    link_hint = _audition_link_hint(item)
-    if link_hint:
-        return f"온라인 공고 확인 ({link_hint})"
-    return where_text
-
-
-def _audition_link_hint(item: CollectedItem) -> str:
-    for url in [*item.external_urls, item.url]:
-        lowered = url.lower()
-        if "forms.gle" in lowered or "docs.google.com/forms" in lowered:
-            return "구글폼"
-        if not lowered.startswith(("http://", "https://")):
-            continue
-        return re.sub(r"^https?://", "", url).rstrip("/")
-    return ""
-
-
-def _extract_audition_fact(
-    text: str,
-    hints: tuple[str, ...],
-    *,
-    fallback: str,
-    require_date: bool = False,
-) -> str:
-    candidates = _candidate_fragments(text, hints)
-    scored: list[tuple[int, int, int, str]] = []
-    for index, candidate in enumerate(candidates):
-        hint_hits = sum(1 for hint in hints if hint.lower() in candidate.lower())
-        if hint_hits == 0:
-            continue
-        score = hint_hits * 3
-        if DATE_PATTERN.search(candidate):
-            score += 4
-        if require_date and not DATE_PATTERN.search(candidate):
-            continue
-        if len(candidate) > 120:
-            score -= 1
-        if score > 0:
-            scored.append((score, -len(candidate), -index, candidate))
-    if not scored:
-        return fallback
-
-    scored.sort(reverse=True)
-    selected: list[str] = []
-    for _, _, _, candidate in scored:
-        if candidate in selected:
-            continue
-        if any(candidate in existing or existing in candidate for existing in selected):
-            continue
-        selected.append(candidate)
-        if len(selected) >= 2:
-            break
-    return " / ".join(selected) if selected else fallback
-
-
-def _candidate_fragments(text: str, hints: tuple[str, ...]) -> list[str]:
-    normalized = _normalize_whitespace(text)
-    if not normalized:
-        return []
-
-    fragments: list[str] = []
-    for part in re.split(r"(?<=[.!?])\s+|[•·▪◆▶※]+|\s+\|\s+|\s{2,}", normalized):
-        cleaned = _clean_fact_fragment(part)
-        if cleaned:
-            fragments.append(cleaned)
-
-    for hint in hints:
-        for match in re.finditer(re.escape(hint), normalized, flags=re.IGNORECASE):
-            cleaned = _clean_fact_fragment(_sentence_context(normalized, match.start(), match.end()))
-            if cleaned:
-                fragments.append(cleaned)
-
-    unique: list[str] = []
-    seen: set[str] = set()
-    for fragment in fragments:
-        if fragment in seen:
-            continue
-        seen.add(fragment)
-        unique.append(fragment)
-    return unique
-
-
-def _sentence_context(text: str, start_index: int, end_index: int) -> str:
-    sentence_start = 0
-    for marker in ".?!":
-        found = text.rfind(marker, 0, start_index)
-        if found >= 0:
-            sentence_start = max(sentence_start, found + 1)
-
-    sentence_end = len(text)
-    candidates = [text.find(marker, end_index) for marker in ".?!"]
-    candidates = [candidate for candidate in candidates if candidate >= 0]
-    if candidates:
-        sentence_end = min(candidates) + 1
-
-    window = text[sentence_start:sentence_end].strip()
-    if window:
-        return window
-
-    start = max(0, start_index - 28)
-    end = min(len(text), end_index + 80)
-    return text[start:end]
-
-
-def _clean_fact_fragment(text: str) -> str:
-    cleaned = _normalize_whitespace(text)
-    cleaned = re.sub(r"^[\-\u2022\u00b7▪◆▶※]+\s*", "", cleaned)
-    cleaned = re.sub(r"^(제목|요약|본문|공지|안내)\s*:\s*", "", cleaned)
-    cleaned = re.sub(r"https?://\S+", "", cleaned)
-    cleaned = re.sub(r"\bgle/\S*", "", cleaned)
-    cleaned = re.sub(r"\b(?:www\.|forms\.gle/|docs\.google\.com/forms/\S+|[A-Za-z0-9.-]+\.[A-Za-z]{2,}/)\S*", "", cleaned)
-    cleaned = re.sub(r"\bDate\b\s*\d{4}[-./]\d{1,2}[-./]\d{1,2}(?:\s+\d{1,2}:\d{2})?", "", cleaned, flags=re.IGNORECASE)
-    if any(marker in cleaned.lower() for marker in ("author", "views", "like", "unlike", "print", "list")):
-        return ""
-    cleaned = re.sub(r"\s*(자세히 보기|더보기|원문 보기)$", "", cleaned)
-    if len(cleaned) < 8:
-        return ""
-    if len(cleaned) > 110:
-        cleaned = cleaned[:109].rstrip() + "…"
-    return cleaned
+    text = _normalize_whitespace(item.body_text or item.summary)
+    details = []
+    for label, pattern in (
+        ("지원 조건", r"(?:지원|응시)\s*자격|모집\s*대상|지원\s*분야"),
+        ("오디션 장소", r"오디션\s*장소"),
+        ("공연 지역", r"공연\s*지역"),
+        ("준비", r"오디션\s*내용|실기\s*과제|준비\s*사항|제출\s*서류"),
+    ):
+        match = re.search(
+            rf"(?:{pattern})\s*[:：\]ㅡ●\- ]+\s*(.{{3,100}}?)(?=\s+(?:- |[0-9]+\. |제출 기간|●)|[.]\s|$)", text,
+        )
+        if match:
+            details.append(f"{label}: {match.group(1).strip()}")
+    email = re.search(r"(?:접수|제출|지원|이메일|메일주소)[^@]{0,42}?(" + EMAIL_PATTERN.pattern + ")", text)
+    if email:
+        details.append(f"접수 이메일: {email.group(1)}")
+    elif any("forms.gle/" in url or "docs.google.com/forms/" in url for url in item.external_urls):
+        details.append("접수: 원문에 구글폼 링크 있음")
+    if not any(detail.startswith(("접수:", "접수 이메일:")) for detail in details):
+        details.append("접수 방법은 원문에서 확인하세요.")
+    return details
 
 
 def _combined_text(item: CollectedItem) -> str:
@@ -1376,9 +1262,9 @@ def _heuristic_category(
     headline_lower = headline_text.lower()
     full_lower = full_text.lower()
     compact = headline_lower.replace(" ", "")
-    if item.source_key == "otr_audition":
+    if item.source_key in {"otr_audition", "kmusical"}:
         return "audition"
-    if re.search(r"(배우|단원|앙상블|출연자|배역)(?:을|를)?(?:추가)?모집|캐스팅콜|오디션(?:공고|모집|접수)", compact):
+    if re.search(r"(배우|단원|앙상블|출연자|배역|스윙|언더스터디)(?:을|를)?(?:추가)?모집|캐스팅콜|오디션(?:공고|모집|접수)", compact):
         return "audition"
     if item.source_key == "otr_support":
         return "support"
@@ -1440,25 +1326,33 @@ def _heuristic_summary(item: CollectedItem) -> str:
         if details:
             return " / ".join(details[:2])
     if item.source_kind in {"news_search", "official_news"}:
+        sentences = []
         for value in (item.summary, item.body_text):
             cleaned = _normalize_whitespace(value)
-            cleaned = re.sub(r"^(?:【[^】]{1,60}】|\|[^|]{1,60}기자\s*\|)\s*", "", cleaned)
-            if not cleaned or re.search(r"�|[\x80-\xff]{5,}", cleaned):
-                continue
-            if cleaned.startswith(title) or cleaned.endswith("관련 보도다.") or cleaned.count("|") >= 3:
-                continue
-            sentence = re.split(r"(?<=다\.)\s*|(?<=[!?])\s+", cleaned, maxsplit=1)[0]
-            if 20 <= len(sentence) <= 220 and sentence.endswith(("다.", "!", "?")):
-                return sentence
+            for line in re.split(r"(?<=다\.)\s*|(?<=[!?])\s+", cleaned, maxsplit=7)[:7]:
+                line = re.sub(r"^(?:【[^】]{1,60}】|\|[^|]{1,60}기자\s*\|)\s*", "", line)
+                if not (20 <= len(line) <= 135 and line.endswith("다.")):
+                    continue
+                if line.startswith(title) or line.endswith(("관련 보도다.", "선보이고 있다.")):
+                    continue
+                if re.search(r"�|[\x80-\xff]{5,}|좌측부터|왼쪽부터|기자입니다|사진[=：:]|전체기사|https?://|\|", line):
+                    continue
+                score = sum(term in line for term in ("캐스팅", "라인업", "초연", "개막", "배우", "예매", "공연", "뮤지컬"))
+                score += bool(re.search(r"\d+(?:월|일|편|회|위|명|만|억)", line))
+                if any(term in title for term in ("캐스팅", "합류", "출연", "복귀")):
+                    score += 5 * bool(re.search(r"역에|캐스팅|출연|합류|복귀", line))
+                if any(term in line for term in ("작품은", "이야기를 그린다", "사진=", "..", "[기자]")):
+                    continue
+                score += 2 * ("라인업" in line or "예매" in line and "예매" in title)
+                score += 2 * ("내한" in line and "내한" in title)
+                sentences.append((score, line))
+        if sentences:
+            return max(sentences, key=lambda pair: pair[0])[1]
         return "세부 내용은 원문에서 확인해 주세요."
     if "티켓오픈" in compact_title:
         if title_work_titles:
             return f"{title_work_titles[0]} 티켓 오픈 일정과 공연 기본 정보를 담은 공식 공지입니다."
         return "티켓 오픈 일정과 공연 기본 정보를 담은 공식 공지입니다."
-    if "오디션" in compact_title:
-        if title_work_titles:
-            return f"{title_work_titles[0]} 관련 지원 일정과 제출 요건을 담은 공식 공고입니다."
-        return "지원 일정과 제출 요건을 담은 공식 공고입니다."
     if "개막" in compact_title or "초연" in compact_title or "프리뷰" in compact_title:
         if title_work_titles:
             return f"{title_work_titles[0]}의 개막 일정이나 주요 캐스팅 변화를 담은 공지입니다."
@@ -1486,7 +1380,7 @@ def _duplicate_key_fallback(
     parts = [category]
     if mentioned_works:
         parts.append(mentioned_works[0].lower())
-    if category in {"audition", "support"}:
+    if category in {*AUDITION_CATEGORIES, "support"}:
         parts.append(re.sub(r"[^0-9a-z가-힣]+", "", title.lower())[:80])
     if mentioned_people:
         parts.append(mentioned_people[0].lower())
@@ -1515,20 +1409,6 @@ def _first_sentence(text: str) -> str:
 
 def _normalize_whitespace(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
-
-
-def _visible_source_errors(
-    source_errors: dict[str, str],
-    *,
-    has_selected_content: bool,
-) -> dict[str, str]:
-    if not has_selected_content:
-        return source_errors
-    return {
-        key: message
-        for key, message in source_errors.items()
-        if key not in SOFT_SOURCE_ERROR_KEYS
-    }
 
 
 def _public_links(config: AppConfig, run_dir: Path) -> dict[str, str] | None:
@@ -1565,29 +1445,24 @@ def _write_run_archive_page(run_dir: Path, digest: DigestRun, timezone: ZoneInfo
         "</head>",
         "<body><main>",
         f"<h1>{html.escape(digest.title)}</h1>",
-        f"<p>{html.escape(digest.intro)}</p>",
+        "<p>" + html.escape(digest.intro).replace("\n", "<br>") + "</p>",
         "<p><a href='summary.md'>summary.md</a> | <a href='message_digest.md'>message_digest.md</a> | <a href='selected_items.json'>selected_items.json</a></p>",
     ]
 
-    archive_sections = list(digest.sections)
-    if digest.news_items:
-        archive_sections.append(DigestSection("news", "키워드 뉴스 브리프", digest.news_items))
-    for section in archive_sections:
+    for section in _display_sections(digest):
         sections.append(f"<section class='story'><h2>{html.escape(section.label)}</h2><ul>")
         for item in section.items:
             sections.append("<li>")
-            sections.append(f"<strong><a href='{html.escape(item.canonical_url)}'>{html.escape(item.title)}</a></strong><br>")
+            sections.append(f"<strong><a href='{html.escape(item.canonical_url)}'>{html.escape(_display_title(item, section.key))}</a></strong><br>")
             sections.append(f"{html.escape(item.one_line_summary)}<br>")
-            if item.watch_point:
+            if item.watch_point and section.key not in {"news", "review"}:
                 sections.append(f"체크: {html.escape(item.watch_point)}<br>")
-            if item.detail_bullets:
+            if item.detail_bullets and section.key != "review":
                 sections.append("<ul class='detail-list'>")
                 for bullet in item.detail_bullets:
                     sections.append(f"<li>{html.escape(bullet)}</li>")
                 sections.append("</ul>")
             meta = f"{item.site_name} | {item.published_at.astimezone(timezone).strftime('%Y-%m-%d')}"
-            if section.key == "news":
-                meta = f"{item.category_label} | {meta}"
             sections.append(f"<small>{html.escape(meta)}</small>")
             sections.append("</li>")
         sections.append("</ul></section>")

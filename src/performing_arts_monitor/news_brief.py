@@ -82,6 +82,18 @@ NEWS_PRIORITY_TERMS = (
     "오디션",
     "오디션공고",
     "앙상블",
+    "스윙",
+    "언더스터디",
+    "창작뮤지컬",
+    "라이선스",
+    "해외진출",
+    "수출",
+    "투어",
+    "매출",
+    "관객",
+    "공연취소",
+    "낭독공연",
+    "리딩공연",
     "공모",
     "레지던시",
     "제작지원",
@@ -251,6 +263,8 @@ def collect_keyword_news(
             combined = _normalize_whitespace(" ".join(value for value in (title, summary, source_name) if value))
             matched_people = _find_mentions(combined, config.tracked_people)
             matched_keywords = _find_mentions(combined, config.tracked_keywords)
+            if query.key in {"musical_call", "industry", "development"} and not _find_mentions(title, query.focus_terms):
+                continue
             if not _looks_relevant(combined, matched_people, matched_keywords):
                 continue
 
@@ -333,16 +347,19 @@ def _build_queries(config: AppConfig, *, hours_back: int) -> list[NewsQuery]:
     day_window = max(1, min(7, math.ceil(hours_back / 24)))
     context = '"뮤지컬" OR "연극" OR "공연예술" OR "오페라"'
     topics = (
-        ("audition", "무대 오디션", '"오디션" OR "배우 모집" OR "출연자 모집" OR "앙상블 모집"'),
+        ("audition", "무대 오디션", '"오디션" OR "배우 모집" OR "출연자 모집" OR "앙상블 모집" OR "스윙 모집" OR "언더스터디 모집"'),
+        ("musical_call", "뮤지컬 배우 모집", '"오디션" OR "배우 모집" OR "캐스팅콜"'),
         ("support", "지원사업", '"공모" OR "지원사업" OR "창작지원" OR "제작 지원" OR "레지던시"'),
         ("musical", "뮤지컬", '"초연" OR "캐스팅" OR "개막" OR "출연" OR "라인업" OR "쇼케이스"'),
         ("female", "여성 배역", '"여배우" OR "여성 배우" OR "여자 배우" OR "여성 앙상블"'),
+        ("industry", "뮤지컬 시장·투어", '"해외 진출" OR "라이선스" OR "투어" OR "매출" OR "관객" OR "수출"'),
+        ("development", "신작 개발", '"창작뮤지컬" OR "리딩 공연" OR "쇼케이스" OR "낭독 공연"'),
         ("production", "제작사", '"제작사" OR "업무협약" OR "채용" OR "공동제작"'),
         ("stage", "공연 소식", '"라인업" OR "개막" OR "초연" OR "재연" OR "캐스팅"'),
     )
     queries = []
     for key, label, terms in topics:
-        scope = '"뮤지컬"' if key == "musical" else f"({context})"
+        scope = '"뮤지컬"' if key in {"musical", "musical_call", "industry", "development"} else f"({context})"
         focus = tuple(re.findall(r'"([^"]+)"', terms))
         queries.append(NewsQuery(key, label, f'{scope} ({terms}) when:{day_window}d', focus))
 

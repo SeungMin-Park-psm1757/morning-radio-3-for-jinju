@@ -123,6 +123,8 @@ SOURCES: tuple[SourceDefinition, ...] = (
     SourceDefinition("emk_notice", "EMK 공지", "EMK", "official_notice", 15.0, EMK_NOTICE_FEED),
     SourceDefinition("emk_news", "EMK 뉴스", "EMK", "official_news", 12.0, EMK_NEWS_FEED),
     SourceDefinition("emk_recruit", "EMK 채용", "EMK", "official_notice", 12.0, EMK_RECRUIT_FEED),
+    SourceDefinition("kmusical", "한국뮤지컬협회 오디션", "한국뮤지컬협회", "official_audition", 16.0,
+                     "https://kmusical.kr/community/associations/recruit"),
     SourceDefinition("otr_audition", "OTR 오디션", "OTR", "community_board", 8.0, OTR_AUDITION_FEED),
     SourceDefinition("otr_support", "OTR 지원사업", "OTR", "community_board", 8.0, "https://otr.co.kr/support/"),
     SourceDefinition("otr_notice", "OTR 공지", "OTR", "community_board", 7.0, OTR_NOTICE_FEED),
@@ -145,6 +147,7 @@ class DetailPayload:
     attachments: list[str]
     external_urls: list[str]
     resolved_url: str | None
+    full_title: str = ""
 
 
 def collect_items(
@@ -186,6 +189,8 @@ def _collect_source(
     now: datetime,
     cutoff: datetime,
 ) -> list[CollectedItem]:
+    if source.key == "kmusical":
+        return _collect_kmusical(source, config=config, now=now, cutoff=cutoff)
     if source.key == "otr_support":
         return _collect_feed_fallback_table(source, config=config, now=now, cutoff=cutoff)
     if source.key.startswith("emk_") or source.key.startswith("otr_"):
@@ -265,6 +270,47 @@ def _collect_feed_source(
     return items
 
 
+def _collect_kmusical(
+    source: SourceDefinition, *, config: AppConfig, now: datetime, cutoff: datetime,
+) -> list[CollectedItem]:
+    soup = _get_soup(source.url, config)
+    links = soup.select('li a[href^="/community/associations/recruit/"]')
+    if not links:
+        raise ValueError("한국뮤지컬협회 게시판 형식 확인 필요")
+    items = []
+    for link in links:
+        title = _normalize_whitespace(link.get_text(" ", strip=True))
+        if not re.search(r"오디션|배우|출연자|앙상블|배역|예술단원", title):
+            continue
+        date_field = link.find_next_sibling("span")
+        posted = _parse_datetime(date_field.get_text(strip=True), config) if date_field else None
+        if posted is None or not cutoff <= posted <= now:
+            continue
+        url = urljoin(source.url, link["href"])
+        try:
+            page = _get_soup(url, config)
+            article = page.select_one("article")
+            if not article:
+                raise ValueError("공고 본문 없음")
+        except (requests.RequestException, ValueError):
+            article = None
+        body = _node_text(article) if article else ""
+        files = _extract_attachment_urls(article, url) if article else []
+        if article:
+            files.extend(urljoin(url, img["src"]) for img in article.select("img[src]") if not img["src"].startswith("data:"))
+        items.append(CollectedItem(
+            source_key=source.key, source_label=source.label, site_name=source.site_name,
+            source_kind=source.source_kind, title=title, url=url, published_at=posted,
+            summary=_first_sentences(body), body_text=body, attachments=files,
+            external_urls=_extract_external_urls(article, url) if article else [],
+            source_weight=source.source_weight, fingerprint=_fingerprint(title, url, source.key),
+            metadata={"detail_failed": article is None},
+        ))
+        if len(items) >= config.max_source_items:
+            break
+    return items
+
+
 def _collect_feed_fallback_table(
     source: SourceDefinition,
     *,
@@ -275,8 +321,27 @@ def _collect_feed_fallback_table(
     list_url = _feed_listing_url(source.url)
     soup = _get_soup(list_url, config)
 
+    earliest = cutoff.astimezone(config.timezone).replace(hour=0, minute=0, second=0, microsecond=0)
+    rows = soup.select("table tbody tr")
+    # Pinned rows and busy weekends can push recent calls onto the next page.
+    if source.key == "otr_audition":
+        for page in (2, 3):
+            dates = [
+                _extract_board_row_datetime(row.select("td"), source.key, config, now)
+                for row in rows if "mb-notice" not in row.get("class", [])
+            ]
+            if any(date and date < earliest for date in dates):
+                break
+            if not soup.select_one(f'a.btn-page-num[title="Page {page}"]'):
+                break
+            try:
+                soup = _get_soup(f"{list_url}?mode=list&board_page={page}", config)
+            except (requests.RequestException, ValueError):
+                break
+            rows.extend(soup.select("table tbody tr:not(.mb-notice)"))
+
     items: list[CollectedItem] = []
-    for row in soup.select("table tbody tr"):
+    for row in rows:
         anchor = row.select_one("td a[href]")
         cells = row.select("td")
         if anchor is None or len(cells) < 2:
@@ -291,8 +356,6 @@ def _collect_feed_fallback_table(
         if source.key == "otr_support" and not re.search(r"뮤지컬|연극|오페라|공연|극단|극장|예술인", title):
             continue
         published_at = _extract_board_row_datetime(cells, source.key, config, now)
-        # Yesterday's OTR rows only show a date. Check the exact posting time on the detail page.
-        earliest = cutoff.astimezone(config.timezone).replace(hour=0, minute=0, second=0, microsecond=0)
         if published_at is None or not earliest <= published_at <= now:
             continue
 
@@ -300,6 +363,9 @@ def _collect_feed_fallback_table(
             detail = _detail_from_url(raw_url, source.key, config)
         except (requests.RequestException, ValueError):
             detail = DetailPayload(None, "", "", [], [], None)
+        if detail.full_title and title.endswith(("..", "…")):
+            prefix = re.match(r"^\[[^]]+\]\s*", title)
+            title = (prefix.group() if prefix else "") + detail.full_title
         if source.site_name == "OTR" and detail.published_at is not None:
             published_at = detail.published_at
         if not cutoff <= published_at <= now:
@@ -672,9 +738,13 @@ def _otr_detail(url: str, config: AppConfig) -> DetailPayload:
     board = body_node
     content = board.select_one(".content-box")
     deadline = board.select_one("tr[id$='_tr_edate'] td")
+    heading = board.select_one("tr[id$='_tr_title'] td span:first-child")
     posted = board.select_one("tr[id$='_tr_title'] td span:last-child")
     published_at = _parse_datetime(posted.get_text(strip=True), config) if posted else None
     body_text = _node_text(content) if content else _node_text(board).split("목록 댓글", 1)[0].strip()
+    pay = board.select_one("tr[id$='_tr_ext2'] td")
+    if pay and pay.get_text(strip=True) and "페이" in pay.parent.get_text(strip=True):
+        body_text = f"출연료 {pay.get_text(' ', strip=True)[:100]}. {body_text}".strip()
     if deadline and deadline.get_text(strip=True):
         body_text = f"접수 마감 {deadline.get_text(strip=True)}. {body_text}".strip()
     attachments = _extract_attachment_urls(board, response.url)
@@ -689,6 +759,7 @@ def _otr_detail(url: str, config: AppConfig) -> DetailPayload:
         attachments=attachments,
         external_urls=external_urls,
         resolved_url=response.url,
+        full_title=heading.get_text(" ", strip=True) if heading else "",
     )
 
 

@@ -5,7 +5,8 @@ from datetime import datetime
 from typing import Any
 
 CATEGORY_LABELS = {
-    "audition": "오디션",
+    "audition": "여성 배역 모집",
+    "audition_open": "혼성·성별 무관 모집",
     "support": "지원사업",
     "works_casting": "작품·캐스팅",
     "people": "배우·인물 동향",
@@ -14,6 +15,7 @@ CATEGORY_LABELS = {
 
 CATEGORY_ORDER = (
     "audition",
+    "audition_open",
     "support",
     "works_casting",
     "people",
@@ -86,6 +88,7 @@ class TriagedItem:
     mentioned_works: list[str] = field(default_factory=list)
     mentioned_organizations: list[str] = field(default_factory=list)
     detail_bullets: list[str] = field(default_factory=list)
+    application_deadline: str = ""
 
     @property
     def category_label(self) -> str:
@@ -119,6 +122,7 @@ class DigestRun:
     sections: list[DigestSection]
     generated_at: datetime
     news_items: list[TriagedItem] = field(default_factory=list)
+    review_items: list[TriagedItem] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -127,4 +131,5 @@ class DigestRun:
             "generated_at": self.generated_at.isoformat(),
             "sections": [section.to_dict() for section in self.sections],
             "news_items": [item.to_dict() for item in self.news_items],
+            "review_items": [item.to_dict() for item in self.review_items],
         }

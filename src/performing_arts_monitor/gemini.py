@@ -160,8 +160,8 @@ Rules:
 - Use `company_news` for company announcements, hiring notices, partnerships, launches, and official corporate updates.
 - Actor interview, award, or personality coverage should usually be excluded unless it directly changes an audition opportunity, casting, or opening schedule.
 - Child-role-only auditions should usually be excluded for this monitor.
-- Prefer adult female-role notices and Seoul-area auditions for this monitor, and exclude audition notices when the metadata does not show a female-role or female-recruiting signal.
-- Exclude audition notices when male roles are included alongside the female roles, because this monitor is intentionally narrowed to women-only opportunities.
+- Prefer adult female-role notices and Seoul-area auditions for this monitor, and retain gender-neutral stage calls.
+- Keep calls that include adult female roles alongside male roles, and gender-neutral calls. Exclude male-only calls and child-only roles. Distinguish the age of the performer from the audience or fictional character.
 - Exclude K-pop, idol, dance-team, or model-recruitment notices unless the metadata clearly shows a stage-actor or musical-theatre context that overrides the generic label.
 - Ticket opening alone is lower-signal unless it indicates a major production milestone or tracked person relevance, and it should usually rank below actionable audition or support items.
 - Completed or closed notices can still be relevant if they are final results for a major audition or a notable production update.

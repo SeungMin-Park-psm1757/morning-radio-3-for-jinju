@@ -57,9 +57,9 @@ class AuditionFilterTests(unittest.TestCase):
         item = _item("뮤지컬 여성 아역 배우 모집")
         self.assertIn("아역", _audition_profile_exclusion_reason(item, "audition"))
 
-    def test_mixed_gender_notice_is_excluded(self) -> None:
+    def test_mixed_gender_notice_is_eligible(self) -> None:
         item = _item("뮤지컬 남성 및 여성 배우 모집")
-        self.assertIn("남성", _audition_profile_exclusion_reason(item, "audition"))
+        self.assertEqual(_audition_profile_exclusion_reason(item, "audition"), "")
 
     def test_kpop_notice_is_excluded(self) -> None:
         item = _item("K-pop 걸그룹 여성 멤버 모집")
