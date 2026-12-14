@@ -112,8 +112,7 @@ The initial MVP collects from:
 
 The workflow is defined in `.github/workflows/daily-monitor.yml`.
 
-- Schedule: weekdays `09:00 KST`
-- Actual GitHub cron is set to `09:10 KST` to avoid the top-of-hour schedule drop zone while still treating the write slot as `09:00 KST`
+- The weekday run is scheduled for `18:00 KST` (`09:00 UTC`). Telegram delivery follows collection and processing, so the actual arrival time depends on the Actions queue and run duration.
 - Default collection window: from the previous scheduled write slot to the current run time
 - Manual `workflow_dispatch` runs default to a `72h` override for easier validation
 - Telegram delivery is enabled when Telegram secrets are present

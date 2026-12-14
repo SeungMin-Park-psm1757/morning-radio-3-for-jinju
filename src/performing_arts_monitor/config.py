@@ -189,7 +189,7 @@ def load_config(args: argparse.Namespace) -> AppConfig:
         hours_back=args.hours_back,
         output_dir=Path(args.output_dir),
         timezone_name=os.getenv("PERFORMING_ARTS_MONITOR_TIMEZONE", "Asia/Seoul"),
-        schedule_hour_local=int(os.getenv("PERFORMING_ARTS_MONITOR_SCHEDULE_HOUR_LOCAL", "9")),
+        schedule_hour_local=int(os.getenv("PERFORMING_ARTS_MONITOR_SCHEDULE_HOUR_LOCAL", "18")),
         weekdays_only=_env_bool("PERFORMING_ARTS_MONITOR_WEEKDAYS_ONLY", True),
         triage_model=os.getenv("PERFORMING_ARTS_MONITOR_TRIAGE_MODEL", "gemini-2.5-flash-lite"),
         max_output_tokens=int(os.getenv("PERFORMING_ARTS_MONITOR_MAX_OUTPUT_TOKENS", "8192")),

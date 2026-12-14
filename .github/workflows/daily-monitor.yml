@@ -8,7 +8,7 @@ on:
         required: false
         default: "72"
   schedule:
-    - cron: "10 0 * * 1-5"
+    - cron: "0 9 * * 1-5"  # 18:00 KST
 
 concurrency:
   group: daily-performing-arts-monitor-${{ github.ref }}
@@ -31,7 +31,7 @@ jobs:
       PERFORMING_ARTS_MONITOR_HOURS_BACK: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.hours_back || '' }}
       PERFORMING_ARTS_MONITOR_TELEGRAM_SILENT: ${{ vars.PERFORMING_ARTS_MONITOR_TELEGRAM_SILENT }}
       PERFORMING_ARTS_MONITOR_PUBLIC_ARCHIVE_BASE_URL: ${{ vars.PERFORMING_ARTS_MONITOR_PUBLIC_ARCHIVE_BASE_URL }}
-      PERFORMING_ARTS_MONITOR_SCHEDULE_HOUR_LOCAL: "9"
+      PERFORMING_ARTS_MONITOR_SCHEDULE_HOUR_LOCAL: "18"
       PERFORMING_ARTS_MONITOR_WEEKDAYS_ONLY: "true"
       PERFORMING_ARTS_MONITOR_SCORE_THRESHOLD: "55"
       PERFORMING_ARTS_MONITOR_MAX_NEWS_ITEMS: "4"

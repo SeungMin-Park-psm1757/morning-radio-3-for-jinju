@@ -53,7 +53,15 @@ class MonitorTests(unittest.TestCase):
     def test_standard_rss_date_and_monday_window(self):
         self.config.hours_back = None
         self.assertEqual(sources._parse_datetime("Mon, 14 Dec 2026 11:00:00 +0000", self.config), NOW)
-        self.assertEqual(self.config.collection_window_start(NOW), datetime(2026, 12, 11, tzinfo=UTC))
+        self.assertEqual(self.config.collection_window_start(NOW), datetime(2026, 12, 11, 9, tzinfo=UTC))
+
+    def test_weekday_window_switches_at_six_pm_kst(self):
+        self.config.hours_back = None
+        monday = datetime(2026, 12, 14, 9, tzinfo=UTC)
+        tuesday = monday + timedelta(days=1)
+        before = tuesday - timedelta(minutes=1)
+        self.assertEqual(self.config.collection_window_start(before), monday - timedelta(days=3))
+        self.assertEqual(self.config.collection_window_start(tuesday), monday)
 
     def test_otr_clock_and_yesterday_use_post_time_not_deadline(self):
         source = next(s for s in sources.SOURCES if s.key == "otr_audition")
