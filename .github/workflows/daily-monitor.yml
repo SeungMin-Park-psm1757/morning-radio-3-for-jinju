@@ -6,15 +6,18 @@ on:
       hours_back:
         description: "Manual run override in hours. Leave empty to use the scheduled window logic."
         required: false
-        default: "72"
+        default: ""
   schedule:
     - cron: "0 9 * * 1-5"  # 18:00 KST
+    - cron: "17 9 * * 1-5"  # 18:17 KST recovery
+    - cron: "43 10 * * 1-5"  # 19:43 KST recovery
 
 concurrency:
   group: daily-performing-arts-monitor-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
+  actions: read
   contents: write
 
 jobs:
@@ -51,19 +54,51 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Check scheduled delivery receipt
+        id: delivery
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PYTHONPATH: src
+        shell: bash
+        run: |
+          slot="$(python -c 'from datetime import UTC, datetime; from performing_arts_monitor.config import build_parser, load_config; print(load_config(build_parser().parse_args([])).delivery_slot(datetime.now(UTC)).isoformat())')"
+          receipt="performing-arts-monitor-${slot:0:10}"
+          count="$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$receipt" --jq .total_count)"
+          [[ "$count" =~ ^[0-9]+$ ]] || exit 1
+          if [[ "$count" != 0 ]]; then
+            echo "Delivery already confirmed for $slot. Skipping." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "slot=$slot" >> "$GITHUB_OUTPUT"
+          echo "receipt=$receipt" >> "$GITHUB_OUTPUT"
+
       - name: Install dependencies
+        if: steps.delivery.outputs.slot != ''
         run: |
           python -m pip install --upgrade pip
           pip install -e .
 
       - name: Check collection and digest rules
+        if: steps.delivery.outputs.slot != ''
         run: python -m unittest discover -s tests
 
       - name: Build performing arts monitor
-        run: |
-          performing-arts-monitor
+        id: monitor
+        if: steps.delivery.outputs.slot != ''
+        env:
+          SLOT_END: ${{ steps.delivery.outputs.slot }}
+        run: performing-arts-monitor --slot-end "$SLOT_END"
+
+      - name: Save delivery receipt and output
+        if: steps.monitor.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.delivery.outputs.receipt }}
+          path: output/
+          if-no-files-found: error
 
       - name: Publish run summary
+        if: always() && steps.monitor.outcome != 'skipped' && hashFiles('output/*/summary.md') != ''
         run: |
           latest_dir="$(find output -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort | tail -n 1)"
           echo "## Digest" >> "$GITHUB_STEP_SUMMARY"
@@ -73,15 +108,8 @@ jobs:
           cat "output/${latest_dir}/summary.md" >> "$GITHUB_STEP_SUMMARY"
         shell: bash
 
-      - name: Upload output artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: performing-arts-monitor-output
-          path: output/
-          if-no-files-found: error
-
       - name: Keep scheduled workflow active
-        if: github.event_name == 'schedule' && success()
+        if: github.event_name == 'schedule' && steps.monitor.outcome == 'success'
         shell: bash
         run: |
           heartbeat_file=".github/workflow-heartbeat"

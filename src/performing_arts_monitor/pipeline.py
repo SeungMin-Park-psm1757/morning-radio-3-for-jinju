@@ -257,13 +257,19 @@ AUDITION_GENRE_EXCLUDE_TERMS = (
 )
 
 
-def run_pipeline(config: AppConfig) -> Path:
+def run_pipeline(config: AppConfig, *, slot_end: datetime | None = None) -> Path:
     now_utc = datetime.now(tz=UTC)
+    if slot_end is not None:
+        if slot_end.tzinfo is None or slot_end > now_utc or config.delivery_slot(slot_end) != slot_end:
+            raise ValueError("Expected a past scheduled delivery time with timezone.")
+        now_utc = slot_end.astimezone(UTC)
     start_utc = config.collection_window_start(now_utc)
     run_dir = config.output_dir / now_utc.strftime("%Y%m%d-%H%M%S")
     run_dir.mkdir(parents=True, exist_ok=True)
 
     raw_items, source_errors = collect_items(config=config, start_utc=start_utc, now=now_utc)
+    if slot_end is not None:
+        raw_items = [item for item in raw_items if start_utc < item.published_at <= now_utc]
     triage_stats: dict[str, int] = {}
     triaged_items = _triage_items(config, raw_items, now_utc, triage_stats)
 
@@ -272,6 +278,8 @@ def run_pipeline(config: AppConfig) -> Path:
         news_raw_items = collect_keyword_news(config=config, start_utc=start_utc, now=now_utc, errors=source_errors)
     except Exception as exc:  # pragma: no cover - resilience path
         source_errors["keyword_news"] = str(exc)
+    if slot_end is not None:
+        news_raw_items = [item for item in news_raw_items if start_utc < item.published_at <= now_utc]
     news_triaged_items = _triage_items(config, news_raw_items, now_utc, triage_stats)
     # Calls found through a press release belong with auditions, not in the news quota.
     calls = [item for item in news_triaged_items if item.category in AUDITION_CATEGORIES]
@@ -334,7 +342,7 @@ def run_pipeline(config: AppConfig) -> Path:
     _write_text(run_dir / "message_digest.md", message_digest)
 
     telegram_metadata: dict[str, Any] = {"sent": False}
-    if config.telegram_enabled:
+    if config.telegram_enabled and not (slot_end and not raw_items and not news_raw_items and source_errors):
         try:
             public_links = _public_links(config, run_dir)
             telegram_metadata = send_digest(
@@ -385,6 +393,9 @@ def run_pipeline(config: AppConfig) -> Path:
         },
     )
     _write_archive_index(config.output_dir, config.archive_limit)
+    if slot_end is not None and not telegram_metadata.get("sent"):
+        reason = telegram_metadata.get("error", "missing credentials or failed collection")
+        raise RuntimeError(f"Scheduled Telegram delivery not confirmed: {reason}")
     return run_dir
 
 

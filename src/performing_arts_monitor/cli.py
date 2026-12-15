@@ -8,5 +8,5 @@ def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
     config = load_config(args)
-    run_dir = run_pipeline(config)
+    run_dir = run_pipeline(config, slot_end=args.slot_end)
     print(f"Performing arts monitor build completed: {run_dir}")

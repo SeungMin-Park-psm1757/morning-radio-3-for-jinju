@@ -214,7 +214,9 @@ def collect_keyword_news(
     now: datetime,
     errors: dict[str, str] | None = None,
 ) -> list[CollectedItem]:
-    queries = _build_queries(config, hours_back=max(24, math.ceil((now - start_utc).total_seconds() / 3600.0)))
+    # RSS relative windows are measured from the actual request, even on delayed runs.
+    query_hours = math.ceil((max(now, datetime.now(UTC)) - start_utc).total_seconds() / 3600.0)
+    queries = _build_queries(config, hours_back=max(24, query_hours))
     collected: dict[str, CollectedItem] = {}
     article_cache: dict[str, tuple[str, str, str | None, float]] = {}
 

@@ -116,10 +116,12 @@ class AppConfig:
         if self.hours_back is not None:
             return now_utc - timedelta(hours=self.hours_back)
 
-        local_now = now_utc.astimezone(self.timezone)
-        current_slot = self._latest_scheduled_slot(local_now)
+        current_slot = self.delivery_slot(now_utc)
         previous_slot = self._previous_scheduled_slot(current_slot)
         return previous_slot.astimezone(UTC)
+
+    def delivery_slot(self, now_utc: datetime) -> datetime:
+        return self._latest_scheduled_slot(now_utc.astimezone(self.timezone))
 
     def _latest_scheduled_slot(self, local_now: datetime) -> datetime:
         candidate_date = local_now.date()
@@ -175,6 +177,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip Gemini calls and use fallback heuristic triage instead.",
     )
+    parser.add_argument("--slot-end", type=datetime.fromisoformat, help="Scheduled delivery cutoff with timezone.")
     return parser
 
 
