@@ -114,11 +114,16 @@ The initial MVP collects from:
 
 The workflow is defined in `.github/workflows/daily-monitor.yml`.
 
-- The weekday run is scheduled for `18:00 KST` (`09:00 UTC`). Telegram delivery follows collection and processing, so the actual arrival time depends on the Actions queue and run duration.
-- Default collection window: from the previous scheduled write slot to the current run time
-- Manual `workflow_dispatch` runs default to a `72h` override for easier validation
-- Telegram delivery is enabled when Telegram secrets are present
+- Weekday triggers are at 18:00, 18:17 and 19:43 KST. The latter two recover missed runs. GitHub may delay or drop scheduled events. Delivery follows collection.
+- Both scheduled and manual runs cover the previous weekday at 18:00 (exclusive) through the latest weekday at 18:00 (inclusive), including weekends on Monday. A delayed run after midnight still uses that cutoff. A manual hours override changes only the start.
+- A successful send records Telegram message IDs and confirmation time in the dated artifact. The cutoff is stored separately as `end_utc`. Runs are serialized and skip dates with a receipt. A failed send, missing credentials or empty collection with errors fails the job. Check Telegram before retrying a partial send or an interrupted artifact upload.
+- For a no-send preview, run locally without Telegram credentials and without `--slot-end`.
 - Scheduled and manual Actions runs use local classification by default. The existing Gemini secret is used only when the repository variable `PERFORMING_ARTS_MONITOR_USE_GEMINI` is `true`. Only enable it after verifying free access for the project and model.
 - Repository variables `PERFORMING_ARTS_MONITOR_TRACKED_PEOPLE` and `PERFORMING_ARTS_MONITOR_TRACKED_KEYWORDS` accept comma-separated values. Empty values use the defaults. The base topic searches stay active. Avoid private terms because this repository publishes the run summary.
-- Manual runs are supported with `workflow_dispatch`
 - A monthly heartbeat commit prevents GitHub from disabling the public repository's scheduled workflow after 60 days of inactivity.
+
+## Optional PC backup
+
+Run `python -m performing_arts_monitor.otr_dispatch` from the installed package with GitHub CLI signed in to this repository. This triggers a real delivery. The Windows task `JinjuMusicalMonitor-1800` runs this helper on weekdays at 18:00 KST under the signed-in user. It can catch up after sleep. Refresh the copy of the package in `%LOCALAPPDATA%\JinjuMusicalMonitor` when updating the helper.
+
+The helper supplies public OTR notice IDs, posting times, titles and up to 1,700 characters of text per listing to the public workflow. It strips common phone numbers, email addresses and URLs. Check the original for application contacts. Keep Telegram credentials on GitHub. If the first run missed OTR, a later PC run can send an OTR-only supplement once for that date. When the PC is unavailable, GitHub continues independently and links to unreadable audition boards for manual review.

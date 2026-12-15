@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import html
 import re
+from datetime import UTC, datetime
 from typing import Any
 
 import requests
@@ -17,43 +18,14 @@ def send_digest(
     digest_markdown: str,
     public_links: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    chat_info = _get_chat_info(config)
     messages = _prepare_text_messages(digest_markdown, public_links)
     message_ids = [_send_text_message(config, text) for text in messages]
     return {
         "sent": True,
         "message_id": message_ids[0],
         "message_ids": message_ids,
-        "target_type": chat_info.get("type"),
-        "target_title": chat_info.get("title"),
-        "target_username": chat_info.get("username"),
-        "thread_id": config.telegram_thread_id,
+        "confirmed_at": datetime.now(UTC).isoformat(),
         "public_links": public_links or {},
-    }
-
-
-def _get_chat_info(config: AppConfig) -> dict[str, Any]:
-    response = requests.post(
-        _telegram_url(config, "getChat"),
-        data={"chat_id": config.telegram_chat_id},
-        timeout=20,
-    )
-    response.raise_for_status()
-    data = response.json()
-    if not data.get("ok"):
-        raise ValueError(f"Telegram getChat failed: {data}")
-
-    result = data["result"]
-    title = (
-        result.get("title")
-        or " ".join(part for part in [result.get("first_name"), result.get("last_name")] if part).strip()
-        or None
-    )
-    return {
-        "id": result.get("id"),
-        "type": result.get("type"),
-        "title": title,
-        "username": result.get("username"),
     }
 
 

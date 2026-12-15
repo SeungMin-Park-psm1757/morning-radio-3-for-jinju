@@ -7,6 +7,10 @@ on:
         description: "Manual run override in hours. Leave empty to use the scheduled window logic."
         required: false
         default: ""
+      otr_snapshot:
+        description: "Optional dated public OTR listings from the local helper"
+        required: false
+        default: ""
   schedule:
     - cron: "0 9 * * 1-5"  # 18:00 KST
     - cron: "17 9 * * 1-5"  # 18:17 KST recovery
@@ -59,6 +63,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PYTHONPATH: src
+          HAS_OTR: ${{ inputs.otr_snapshot != '' }}
         shell: bash
         run: |
           slot="$(python -c 'from datetime import UTC, datetime; from performing_arts_monitor.config import build_parser, load_config; print(load_config(build_parser().parse_args([])).delivery_slot(datetime.now(UTC)).isoformat())')"
@@ -66,8 +71,21 @@ jobs:
           count="$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$receipt" --jq .total_count)"
           [[ "$count" =~ ^[0-9]+$ ]] || exit 1
           if [[ "$count" != 0 ]]; then
-            echo "Delivery already confirmed for $slot. Skipping." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
+            if [[ "$HAS_OTR" != true ]]; then
+              echo "Delivery already confirmed for $slot. Skipping." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            extra="$receipt-otr"
+            if [[ "$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$extra" --jq .total_count)" != 0 ]]; then
+              exit 0
+            fi
+            gh run download --name "$receipt" --dir "$RUNNER_TEMP/previous"
+            if ! jq -e '.telegram.sent and .local_otr_count == null and (.source_errors.otr_audition != null or .raw_item_count == 0)' "$RUNNER_TEMP"/previous/*/run_metadata.json >/dev/null; then
+              echo "Previous delivery already covered OTR. Skipping." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            receipt="$extra"
+            echo "supplement=true" >> "$GITHUB_OUTPUT"
           fi
           echo "slot=$slot" >> "$GITHUB_OUTPUT"
           echo "receipt=$receipt" >> "$GITHUB_OUTPUT"
@@ -87,10 +105,12 @@ jobs:
         if: steps.delivery.outputs.slot != ''
         env:
           SLOT_END: ${{ steps.delivery.outputs.slot }}
+          OTR_SNAPSHOT: ${{ inputs.otr_snapshot }}
+          OTR_SUPPLEMENT: ${{ steps.delivery.outputs.supplement }}
         run: performing-arts-monitor --slot-end "$SLOT_END"
 
       - name: Save delivery receipt and output
-        if: steps.monitor.outcome == 'success'
+        if: steps.monitor.outcome == 'success' && hashFiles('output/*/run_metadata.json') != ''
         uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.delivery.outputs.receipt }}

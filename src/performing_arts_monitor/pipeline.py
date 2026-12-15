@@ -257,7 +257,10 @@ AUDITION_GENRE_EXCLUDE_TERMS = (
 )
 
 
-def run_pipeline(config: AppConfig, *, slot_end: datetime | None = None) -> Path:
+def run_pipeline(
+    config: AppConfig, *, slot_end: datetime | None = None,
+    otr_items: list[CollectedItem] | None = None, supplement: bool = False,
+) -> Path:
     now_utc = datetime.now(tz=UTC)
     if slot_end is not None:
         if slot_end.tzinfo is None or slot_end > now_utc or config.delivery_slot(slot_end) != slot_end:
@@ -267,7 +270,14 @@ def run_pipeline(config: AppConfig, *, slot_end: datetime | None = None) -> Path
     run_dir = config.output_dir / now_utc.strftime("%Y%m%d-%H%M%S")
     run_dir.mkdir(parents=True, exist_ok=True)
 
-    raw_items, source_errors = collect_items(config=config, start_utc=start_utc, now=now_utc)
+    if supplement:
+        if not slot_end or not otr_items:
+            raise ValueError("An OTR supplement requires dated notices")
+        raw_items, source_errors = otr_items, {}
+    else:
+        raw_items, source_errors = collect_items(
+            config=config, start_utc=start_utc, now=now_utc, otr_items=otr_items
+        )
     if slot_end is not None:
         raw_items = [item for item in raw_items if start_utc < item.published_at <= now_utc]
     triage_stats: dict[str, int] = {}
@@ -275,7 +285,8 @@ def run_pipeline(config: AppConfig, *, slot_end: datetime | None = None) -> Path
 
     news_raw_items: list[CollectedItem] = []
     try:
-        news_raw_items = collect_keyword_news(config=config, start_utc=start_utc, now=now_utc, errors=source_errors)
+        if not supplement:
+            news_raw_items = collect_keyword_news(config=config, start_utc=start_utc, now=now_utc, errors=source_errors)
     except Exception as exc:  # pragma: no cover - resilience path
         source_errors["keyword_news"] = str(exc)
     if slot_end is not None:
@@ -304,6 +315,12 @@ def run_pipeline(config: AppConfig, *, slot_end: datetime | None = None) -> Path
 
     review_items = _review_calls(triaged_items)[:config.max_total_items]
     digest = _build_digest(config, sections, news_selected_items, now_utc, source_errors, review_items)
+    if supplement:
+        if not selected_items and not review_items:
+            print("No matching OTR auditions to supplement.")
+            return run_dir
+        digest.title = f"{now_utc.astimezone(config.timezone):%Y-%m-%d %H시} 오디션 추가 안내"
+        digest.intro = f"앞서 빠진 OTR 공고입니다. 모집 {len(selected_items)}건 · 자격 확인 {len(review_items)}건"
     topics = Counter(
         _news_topic(item) for item in news_candidates
         if item.keep and "뮤지컬" in item.title and item.final_score >= config.news_score_threshold
@@ -379,6 +396,8 @@ def run_pipeline(config: AppConfig, *, slot_end: datetime | None = None) -> Path
             "start_utc": start_utc.isoformat(),
             "end_utc": now_utc.isoformat(),
             "llm_enabled": config.llm_enabled,
+            "local_otr_count": len(otr_items) if otr_items is not None else None,
+            "supplement": supplement,
             "triage_counts": triage_stats,
             "telegram": telegram_metadata,
             "source_errors": source_errors,
@@ -942,6 +961,8 @@ def _build_digest(
     count = sum(len(section.items) for section in sections if section.key in AUDITION_CATEGORIES)
     others = sum(len(section.items) for section in sections) - count
     intro = f"오디션 {count}건 · 자격 확인 {len(review_items)}건 · 업계 뉴스 {len(news_items)}건 · 공지 {others}건"
+    if not count and "otr_audition" in source_errors:
+        intro = intro.replace("오디션 0건", "오디션 집계 불완전")
     if source_errors:
         intro += " (일부 수집 실패)"
     return DigestRun(
@@ -988,7 +1009,13 @@ def _render_message_digest(
             lines.extend((f"  링크: {item.canonical_url}", ""))
     if source_errors:
         lines.append("## 수집 상태")
-        lines.extend(f"- {key}: 수집 실패" for key in sorted(source_errors))
+        for key in sorted(source_errors):
+            if key == "otr_audition":
+                lines.extend(["- OTR 오디션 목록 미확인 · 직접 확인해 주세요.", "  링크: https://otr.co.kr/audition/"])
+            elif key == "kmusical":
+                lines.extend(["- 한국뮤지컬협회 목록 미확인", "  링크: https://kmusical.kr/community/associations/recruit"])
+            else:
+                lines.append(f"- {key}: 수집 실패")
     return "\n".join(lines).strip() + "\n"
 
 
@@ -1115,7 +1142,7 @@ def _application_deadline(item: CollectedItem) -> str:
 def _is_open_call(item: CollectedItem) -> bool:
     text = re.sub(r"[\s·,./&ㆍ]+", "", f"{item.title} {item.body_text} {item.summary}").replace("남녀노소", "")
     return bool(re.search(
-        r"남녀|남여|남[및과]여|성별[:：]?(?:무관|제한없|불문)|젠더프리|"
+        r"남[1-9]\d*명?여[1-9]\d*|여[1-9]\d*명?남[1-9]\d*|남녀|남여|남[및과]여|성별[:：]?(?:무관|제한없|불문)|젠더프리|"
         r"남(?:성|자|배우|\d+명)(?:및|과)?여(?:성|자|배우|\d+명)|"
         r"여(?:성|자|배우|\d+명)(?:및|와)?남(?:성|자|배우|\d+명)", text,
     ) or (re.search(r"여(?:성|자|배우|\d+명)", item.title) and re.search(r"남(?:성|자|배우|\d+명)", item.title)))
@@ -1169,7 +1196,7 @@ def _audition_detail_bullets(item: CollectedItem) -> list[str]:
         ("준비", r"오디션\s*내용|실기\s*과제|준비\s*사항|제출\s*서류"),
     ):
         match = re.search(
-            rf"(?:{pattern})\s*[:：\]ㅡ●\- ]+\s*(.{{3,100}}?)(?=\s+(?:- |[0-9]+\. |제출 기간|●)|[.]\s|$)", text,
+            rf"(?:{pattern})\s*[:：\]ㅡ●\- ]+\s*(.{{3,100}}?)(?=\s+(?:- |[0-9]+\. |제출 기간|●|\* )|[.]\s|$)", text,
         )
         if match:
             details.append(f"{label}: {match.group(1).strip()}")

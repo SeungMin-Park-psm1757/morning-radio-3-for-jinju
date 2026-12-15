@@ -155,6 +155,7 @@ def collect_items(
     config: AppConfig,
     start_utc: datetime | None = None,
     now: datetime | None = None,
+    otr_items: list[CollectedItem] | None = None,
 ) -> tuple[list[CollectedItem], dict[str, str]]:
     reference_time = now or datetime.now(tz=UTC)
     cutoff = start_utc or config.collection_window_start(reference_time)
@@ -163,7 +164,10 @@ def collect_items(
 
     for source in SOURCES:
         try:
-            items = _collect_source(source, config=config, now=reference_time, cutoff=cutoff)
+            if source.key == "otr_audition" and otr_items is not None:
+                items = otr_items
+            else:
+                items = _collect_source(source, config=config, now=reference_time, cutoff=cutoff)
             collected.extend(items)
             failed = sum(bool(item.metadata.get("detail_failed")) for item in items)
             if failed:
@@ -340,6 +344,8 @@ def _collect_feed_fallback_table(
                 break
             rows.extend(soup.select("table tbody tr:not(.mb-notice)"))
 
+    if not any(row.select_one("td a[href]") for row in rows):
+        raise ValueError(f"{source.label} 게시판 목록을 읽을 수 없음")
     items: list[CollectedItem] = []
     for row in rows:
         anchor = row.select_one("td a[href]")
@@ -1052,6 +1058,11 @@ def _get(url: str, config: AppConfig, **kwargs: object) -> requests.Response:
                     timeout=_request_timeout_seconds(candidate_url, config),
                     **kwargs,
                 )
+                if response.status_code == 429 and attempt == 0 and attempts_per_candidate > 1:
+                    retry_after = response.headers.get("Retry-After", "5")
+                    if retry_after.isdecimal() and int(retry_after) <= 30:
+                        time_module.sleep(max(1, int(retry_after)))
+                        continue
                 response.raise_for_status()
                 response.encoding = page_encoding(response.content)
                 content_type = (response.headers.get("content-type") or "").lower()

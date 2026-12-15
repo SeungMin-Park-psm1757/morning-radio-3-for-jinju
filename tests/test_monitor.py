@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 import requests
 from bs4 import BeautifulSoup
 
-from performing_arts_monitor import news_brief as news, pipeline, sources, telegram
+from performing_arts_monitor import news_brief as news, otr_dispatch, pipeline, sources, telegram
 from performing_arts_monitor.config import build_parser, load_config
 from performing_arts_monitor.gemini import GeminiTriage
 from performing_arts_monitor.models import CollectedItem
@@ -62,6 +62,104 @@ class MonitorTests(unittest.TestCase):
         before = tuesday - timedelta(minutes=1)
         self.assertEqual(self.config.collection_window_start(before), monday - timedelta(days=3))
         self.assertEqual(self.config.collection_window_start(tuesday), monday)
+
+    def test_delayed_delivery_slot_and_weekend(self):
+        friday = datetime(2025, 12, 12, 9, tzinfo=UTC)
+        for hours in (0, 5, 14, 33, 71):
+            self.assertEqual(self.config.delivery_slot(friday + timedelta(hours=hours)), friday)
+        for bad in (friday.replace(tzinfo=None), friday + timedelta(hours=1), friday + timedelta(days=1),
+                    datetime(2099, 1, 1, 9, tzinfo=UTC)):
+            with self.assertRaises(ValueError):
+                pipeline.run_pipeline(self.config, slot_end=bad)
+
+    def test_delayed_run_uses_one_closed_end_for_news_and_boards(self):
+        end = datetime(2025, 12, 16, 9, tzinfo=UTC)
+        self.config.hours_back = None
+        self.config.telegram_bot_token = self.config.telegram_chat_id = "test"
+        entries = [item(f"뮤지컬 {i} 캐스팅") for i in range(3)]
+        for entry, delta in zip(entries, (-86400, 0, 1)):
+            entry.published_at = end + timedelta(seconds=delta)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            pipeline, "collect_items", return_value=(entries, {})
+        ), patch.object(pipeline, "collect_keyword_news", return_value=entries), patch.object(
+            pipeline, "send_digest", return_value={"sent": True}
+        ) as send:
+            self.config.output_dir = Path(tmp)
+            run = pipeline.run_pipeline(self.config, slot_end=end)
+            send.assert_called_once()
+            for name in ("raw_items", "news_raw_items"):
+                rows = json.loads((run / f"{name}.json").read_text("utf8"))["items"]
+                self.assertEqual([r["title"] for r in rows], [entries[1].title])
+
+    def test_unconfirmed_delivery_fails_without_leaking_secrets(self):
+        end = datetime(2025, 12, 16, 9, tzinfo=UTC)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            pipeline, "collect_items", return_value=([], {})
+        ) as boards, patch.object(pipeline, "collect_keyword_news", return_value=[]), patch.object(
+            pipeline, "send_digest", side_effect=ValueError("private-token")
+        ) as send:
+            self.config.output_dir = Path(tmp)
+            with self.assertRaisesRegex(RuntimeError, "missing credentials"):
+                pipeline.run_pipeline(self.config, slot_end=end)
+            self.config.telegram_bot_token = self.config.telegram_chat_id = "test"
+            boards.return_value = ([], {"otr_audition": "failed"})
+            with self.assertRaises(RuntimeError):
+                pipeline.run_pipeline(self.config, slot_end=end)
+            send.assert_not_called()
+            boards.return_value = ([], {})
+            with self.assertRaisesRegex(RuntimeError, "ValueError") as caught:
+                pipeline.run_pipeline(self.config, slot_end=end)
+            self.assertNotIn("private-token", str(caught.exception))
+
+    def test_blank_otr_response_is_not_an_empty_board(self):
+        with patch.object(sources, "_get_soup", return_value=BeautifulSoup("<script></script>", "html.parser")):
+            with self.assertRaises(ValueError):
+                sources._collect_feed_fallback_table(
+                    otr_dispatch.BOARD, config=self.config, cutoff=NOW - timedelta(days=1), now=NOW
+                )
+        errors = {"otr_audition": "empty"}
+        digest = pipeline._build_digest(self.config, [], [], NOW, errors, [])
+        message = pipeline._render_message_digest(digest, self.config.timezone, errors)
+        self.assertNotIn("오디션 0건", message)
+        self.assertIn("https://otr.co.kr/audition/", message)
+
+    def test_pc_snapshot_and_otr_only_supplement(self):
+        end = datetime(2025, 12, 16, 9, tzinfo=UTC)
+        entry = item("뮤지컬 배우 모집 (남3/여3)", "otr_audition", "접수 마감 2025-12-20. test@example.org 010-1234-5678")
+        entry.published_at, entry.url = end, "https://otr.co.kr/audition/?vid=12"
+        data = otr_dispatch.snapshot([entry], end)
+        self.assertNotIn("@", data)
+        self.assertNotIn("5678", data)
+        with self.assertRaises(ValueError):
+            otr_dispatch.parse_notices(data, end + timedelta(days=1))
+        with self.assertRaises(ValueError):
+            otr_dispatch.parse_notices(data.replace('"12"', '"../other"'), end)
+        self.config.telegram_bot_token = self.config.telegram_chat_id = "test"
+        with tempfile.TemporaryDirectory() as tmp, patch.object(pipeline, "collect_items") as collect, patch.object(
+            pipeline, "collect_keyword_news"
+        ) as articles, patch.object(pipeline, "send_digest", return_value={"sent": True}) as send:
+            self.config.output_dir = Path(tmp)
+            pipeline.run_pipeline(self.config, slot_end=end, otr_items=otr_dispatch.parse_notices(data, end),
+                                  supplement=True)
+            collect.assert_not_called()
+            articles.assert_not_called()
+            send.assert_called_once()
+            message = send.call_args.kwargs["digest_markdown"]
+            self.assertIn("추가 안내", message)
+            self.assertIn("혼성", message)
+            self.assertIn(entry.url, message)
+            self.assertNotIn("업계 뉴스", message)
+
+    def test_rate_limit_respects_short_retry_after(self):
+        limited, ok = requests.Response(), requests.Response()
+        limited.status_code, ok.status_code = 429, 200
+        limited.headers["Retry-After"] = "7"
+        ok._content = b"<html></html>"
+        with patch.object(sources.requests, "get", side_effect=[limited, ok]), patch.object(
+            sources.time_module, "sleep"
+        ) as sleep:
+            self.assertIs(sources._get("https://example.org", self.config), ok)
+            sleep.assert_called_once_with(7)
 
     def test_otr_clock_and_yesterday_use_post_time_not_deadline(self):
         source = next(s for s in sources.SOURCES if s.key == "otr_audition")
@@ -119,7 +217,7 @@ class MonitorTests(unittest.TestCase):
         self.assertTrue(news._looks_relevant("인기 드라마 원작 뮤지컬 개막", [], ["개막"]))
 
     def test_open_calls_stay_separate_even_after_model_reclassification(self):
-        for text in ("남녀", "남·여", "여성 및 남성", "성별 무관 여성 가능", "여성 아역"):
+        for text in ("남녀", "남·여", "여성 및 남성", "남3/여3", "여2·남1", "성별 무관 여성 가능", "여성 아역"):
             entry = item(f"[뮤지컬] {text} 앙상블 모집", "otr_audition")
             local = pipeline._local_assessment(entry, self.config, NOW)
             merged = pipeline._merge_assessment(entry, local, {
